@@ -26,7 +26,7 @@ impl Config {
     Config::parse(
       env::args()
         .nth(1)
-        .unwrap_or_else(|| "0.0.0.0:8124".to_string()),
+        .unwrap_or_else(|| "127.0.0.1:8124".to_string()),
       |name| env::var(name).ok(),
     )
   }

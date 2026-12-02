@@ -5,7 +5,7 @@ A slideshow photo viewer for a wall-mounted display. A Rust server reads photos 
 ## Run
 
 ```
-cargo run --release -- 0.0.0.0:8124
+cargo run --release
 ```
 
 Then open `http://<host>:8124/` on the display and put the browser fullscreen (on iOS, "Add to Home Screen" plus `apple-mobile-web-app-capable` gets you a chrome-free window). Run from the project root: the page files are served out of `client/`.
@@ -19,7 +19,7 @@ Then open `http://<host>:8124/` on the display and put the browser fullscreen (o
 | `PHOTO_PAUSE` | `120` | seconds the slideshow holds after a manual swipe |
 | `PHOTO_SEED` | `0` | salt for the display order |
 
-The first positional argument is the listen address (default `0.0.0.0:8124`).
+The first positional argument is the listen address (default `127.0.0.1:8124`). Bind `0.0.0.0:8124` to serve other devices on the network.
 
 ## How it works
 
@@ -32,6 +32,8 @@ The first positional argument is the listen address (default `0.0.0.0:8124`).
 **The next frame is ready before it is needed.** After every change the server renders the current photo, then the next, then the previous, one render at a time on a blocking thread. A rendered frame is cached, so the interval expiring is just a pointer move: the pixels are already on the client. The cache holds the photos either side of the current one.
 
 **Swiping holds the slideshow.** A swipe sends `step`, which moves the index and sets a resume time two minutes out. Every further swipe pushes it out again. When it expires the server restarts the interval from zero, so the photo the viewer stopped on still gets its full time on screen. All timing derives from two instants — when the current photo went up, and when the pause ends — so there is no per-client state to keep in sync, and multiple displays stay on the same photo.
+
+**Idle means idle.** With no display connected the slideshow holds its photo: no ticking, no decoding, no encoding, and the first frame is not even rendered until someone joins. A display that connects starts a fresh interval on the photo that was already showing, so it gets the full time rather than catching the tail of an interval that ran while nobody was there.
 
 **Failures are skipped.** A photo that will not decode is logged and skipped rather than retried on every tick; if the current one is broken the slideshow moves past it.
 

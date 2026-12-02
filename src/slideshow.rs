@@ -145,7 +145,20 @@ impl Slideshow {
     self.publish_state();
   }
 
+  /// True while at least one display is still listening. Dead channels
+  /// are dropped here, so this is the single answer to "is anyone
+  /// watching?" — the slideshow does no work when the answer is no.
+  fn watching(&mut self) -> bool {
+    self.clients.retain(|tx| !tx.is_closed());
+    !self.clients.is_empty()
+  }
+
   fn join(&mut self, tx: UnboundedSender<Message>) {
+    // A display arriving at an idle frame starts a fresh interval, so it
+    // sees the photo it walked in on for its full time.
+    if !self.watching() {
+      self.changed_at = Instant::now();
+    }
     let _ = tx.unbounded_send(welcome(self.state()));
     if let Some(frame) = self.frames.get(&self.index) {
       let _ = tx.unbounded_send(Message::binary(frame.clone()));
@@ -213,6 +226,11 @@ impl Slideshow {
     if self.preparing.is_some() || self.library.is_empty() {
       return;
     }
+    // Decoding a photo for a display that is not there is pure waste, so
+    // the first frame is rendered when the first client joins.
+    if !self.watching() {
+      return;
+    }
     let wanted = [0, 1, -1]
       .into_iter()
       .map(|delta| self.wrap(delta))
@@ -258,6 +276,11 @@ impl Slideshow {
   }
 
   pub fn tick(&mut self, now: Instant) {
+    // With no display connected there is nothing to advance to: the
+    // slideshow holds its photo and the clock is not consulted.
+    if !self.watching() {
+      return;
+    }
     match self.beat(now) {
       Beat::Nothing => {}
       Beat::Resume => self.resume(now),
@@ -274,7 +297,6 @@ pub async fn slideshow_loop(
   library: Library,
 ) {
   let mut show = Slideshow::new(cfg, library, cmds);
-  show.prepare();
   let mut ticker = interval(TICK);
   ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
   loop {
@@ -346,6 +368,50 @@ mod tests {
       "the photo the viewer stopped on gets its full time"
     );
     assert_eq!(show.beat(resume + show.cfg.interval), Beat::Advance);
+  }
+
+  #[test]
+  fn an_unwatched_slideshow_holds_its_photo() {
+    let mut show = slideshow("idle", 3);
+    let now = Instant::now();
+    show.tick(now + show.cfg.interval);
+    show.tick(now + show.cfg.interval * 100);
+    assert_eq!(show.index, 0, "no display, so nothing to advance to");
+    assert!(
+      show.frames.is_empty(),
+      "and no photo is decoded for nobody"
+    );
+  }
+
+  #[test]
+  fn the_last_display_leaving_stops_the_clock() {
+    let mut show = slideshow("leave", 3);
+    let (tx, display) = unbounded::<Message>();
+    show.join(tx);
+    assert!(show.watching());
+    drop(display);
+    let now = Instant::now();
+    show.tick(now + show.cfg.interval);
+    assert_eq!(show.index, 0);
+  }
+
+  #[test]
+  fn a_display_joining_starts_a_fresh_interval() {
+    let mut show = slideshow("join", 3);
+    let now = Instant::now();
+    // A long time passes with nobody watching.
+    show.tick(now + Duration::from_secs(3600));
+    let (tx, _display) = unbounded::<Message>();
+    show.join(tx);
+    let joined = Instant::now();
+    assert_eq!(
+      show.beat(
+        joined + show.cfg.interval - Duration::from_millis(100)
+      ),
+      Beat::Nothing,
+      "the photo it walked in on gets its full time"
+    );
+    assert_eq!(show.beat(joined + show.cfg.interval), Beat::Advance);
   }
 
   #[test]
