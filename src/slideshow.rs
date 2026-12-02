@@ -223,18 +223,24 @@ impl Slideshow {
     self.preparing = Some(index);
     let path = self.library.path(index).to_path_buf();
     let (width, height) = (self.cfg.width, self.cfg.height);
+    let quality = self.cfg.quality;
     let cmds = self.cmds.clone();
     // Decoding and scaling a full-size photo is far too slow for the
     // async loop, so it happens on a blocking thread and reports back.
     tokio::task::spawn_blocking(move || {
-      let cmd =
-        match frame::render(&path, index as u32, width, height) {
-          Ok(frame) => Command::Prepared(index, frame),
-          Err(err) => {
-            eprintln!("skipping {}: {err}", path.display());
-            Command::Failed(index)
-          }
-        };
+      let cmd = match frame::render(
+        &path,
+        index as u32,
+        width,
+        height,
+        quality,
+      ) {
+        Ok(frame) => Command::Prepared(index, frame),
+        Err(err) => {
+          eprintln!("skipping {}: {err}", path.display());
+          Command::Failed(index)
+        }
+      };
       cmds.unbounded_send(cmd).ok();
     });
   }
@@ -432,15 +438,18 @@ mod tests {
 
     // The first frame lands once the render thread finishes it.
     let frame = next_frame(&mut display).await;
-    assert_eq!(frame.len(), HEADER + 1024 * 768 * 4);
     assert_eq!(
       u32::from_le_bytes(frame[0..4].try_into().unwrap()),
       0
     );
-    assert_eq!(
-      u16::from_le_bytes(frame[4..6].try_into().unwrap()),
-      1024
+    let jpeg = &frame[HEADER..];
+    assert!(
+      jpeg.len() < 1024 * 768,
+      "a slide is encoded, not raw pixels: {} bytes",
+      jpeg.len()
     );
+    let photo = image::load_from_memory(jpeg).unwrap();
+    assert_eq!((photo.width(), photo.height()), (1024, 768));
 
     // A swipe moves the photo and holds the slideshow.
     cmds.unbounded_send(Command::Step(1)).unwrap();

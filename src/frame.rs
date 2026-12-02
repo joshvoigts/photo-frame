@@ -1,6 +1,6 @@
 use image::{
-  imageops::FilterType, DynamicImage, ImageDecoder, ImageReader,
-  RgbaImage,
+  codecs::jpeg::JpegEncoder, imageops::FilterType, DynamicImage,
+  ImageDecoder, ImageReader, RgbImage,
 };
 use std::{
   io::{self, Error},
@@ -8,30 +8,33 @@ use std::{
 };
 use tokio_tungstenite::tungstenite::Bytes;
 
-/// Bytes before the pixels: index, width, height, little endian.
-pub const HEADER: usize = 8;
+/// Bytes before the encoded photo: its index, little endian.
+pub const HEADER: usize = 4;
 
-/// Renders one photo into exactly the payload the client draws: a small
-/// header, then `width * height` RGBA pixels. The photo is scaled down to
+/// Renders one photo into exactly the payload the client draws: the photo
+/// index, then a JPEG of the finished frame. The photo is scaled down to
 /// fit and centred, so nothing is cropped and the leftover is black.
+///
+/// The frame is encoded rather than sent as raw pixels because raw RGBA
+/// costs four bytes a pixel — 3 MB for a 1024x768 frame, against roughly
+/// 150 KB for the same picture as a JPEG — and every display would have to
+/// pull the whole of it. The browser's own decoder then does the rest,
+/// which on a small, pre-scaled image is far cheaper than shipping it.
 pub fn render(
   path: &Path,
   index: u32,
   width: u32,
   height: u32,
+  quality: u8,
 ) -> io::Result<Bytes> {
   let photo = load(path)?;
-  let scaled = fit(&photo, width, height);
-  let mut pixels = vec![0u8; width as usize * height as usize * 4];
-  for pixel in pixels.chunks_exact_mut(4) {
-    pixel[3] = 255;
-  }
-  blit(&scaled, width, height, &mut pixels);
-  let mut payload = Vec::with_capacity(HEADER + pixels.len());
+  let mut frame = RgbImage::new(width, height);
+  blit(&fit(&photo, width, height), &mut frame);
+  let mut payload = Vec::with_capacity(HEADER);
   payload.extend_from_slice(&index.to_le_bytes());
-  payload.extend_from_slice(&(width as u16).to_le_bytes());
-  payload.extend_from_slice(&(height as u16).to_le_bytes());
-  payload.extend_from_slice(&pixels);
+  JpegEncoder::new_with_quality(&mut payload, quality)
+    .encode_image(&frame)
+    .map_err(Error::other)?;
   Ok(Bytes::from(payload))
 }
 
@@ -51,7 +54,7 @@ fn load(path: &Path) -> io::Result<DynamicImage> {
 }
 
 /// Scales `photo` to the largest size that fits, keeping its shape.
-fn fit(photo: &DynamicImage, width: u32, height: u32) -> RgbaImage {
+fn fit(photo: &DynamicImage, width: u32, height: u32) -> RgbImage {
   let (source_width, source_height) =
     (photo.width().max(1), photo.height().max(1));
   let scale = (f64::from(width) / f64::from(source_width))
@@ -68,27 +71,23 @@ fn fit(photo: &DynamicImage, width: u32, height: u32) -> RgbaImage {
       scaled_height as u32,
       FilterType::Triangle,
     )
-    .to_rgba8()
+    .to_rgb8()
 }
 
-/// Copies `scaled` into the middle of the frame, leaving the margins as
-/// they were (black, opaque).
-fn blit(
-  scaled: &RgbaImage,
-  width: u32,
-  height: u32,
-  pixels: &mut [u8],
-) {
+/// Copies `scaled` into the middle of `frame`, leaving the margins black.
+fn blit(scaled: &RgbImage, frame: &mut RgbImage) {
+  let (width, height) = frame.dimensions();
   let (scaled_width, scaled_height) = scaled.dimensions();
   let offset_x = (width - scaled_width) / 2;
   let offset_y = (height - scaled_height) / 2;
   let source = scaled.as_raw();
-  let stride = scaled_width as usize * 4;
+  let target = frame.as_mut();
+  let stride = scaled_width as usize * 3;
   for row in 0..scaled_height as usize {
     let from = row * stride;
     let to =
-      ((offset_y + row as u32) * width + offset_x) as usize * 4;
-    pixels[to..to + stride]
+      ((offset_y + row as u32) * width + offset_x) as usize * 3;
+    target[to..to + stride]
       .copy_from_slice(&source[from..from + stride]);
   }
 }
@@ -100,7 +99,7 @@ mod tests {
   use std::fs;
 
   #[test]
-  fn letterboxes_without_cropping() {
+  fn encodes_a_letterboxed_frame() {
     let dir = std::env::temp_dir()
       .join(format!("photo-frame-render-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
@@ -111,34 +110,37 @@ mod tests {
     }
     photo.save(&path).unwrap();
 
-    let payload = render(&path, 3, 4, 4).unwrap();
-    assert_eq!(payload.len(), HEADER + 4 * 4 * 4);
+    let payload = render(&path, 3, 64, 64, 90).unwrap();
     assert_eq!(
       u32::from_le_bytes(payload[0..4].try_into().unwrap()),
       3,
       "header carries the photo index"
     );
-    assert_eq!(
-      u16::from_le_bytes(payload[4..6].try_into().unwrap()),
-      4
+
+    let jpeg = &payload[HEADER..];
+    let raw = 64 * 64 * 3;
+    assert!(
+      jpeg.len() < raw / 4,
+      "encoded, not raw pixels: {} vs {raw}",
+      jpeg.len()
     );
 
-    let pixel = |x: usize, y: usize| {
-      let at = HEADER + (y * 4 + x) * 4;
-      [
-        payload[at],
-        payload[at + 1],
-        payload[at + 2],
-        payload[at + 3],
-      ]
-    };
-    // A 4x2 photo in a 4x4 frame keeps its full width and gets one black
-    // row above and one below.
-    assert_eq!(pixel(0, 0), [0, 0, 0, 255]);
-    assert_eq!(pixel(3, 3), [0, 0, 0, 255]);
-    let middle = pixel(1, 1);
-    assert!(middle[0] > 150, "photo pixels survive the scaling");
-    assert_eq!(middle[3], 255, "frames are opaque");
+    // A 4x2 photo in a 64x64 frame keeps its full width and gets black
+    // bars above and below.
+    let frame = image::load_from_memory(jpeg).unwrap().to_rgb8();
+    assert_eq!(frame.dimensions(), (64, 64));
+    for y in [0, 63] {
+      let bar = frame.get_pixel(32, y).0;
+      assert!(
+        bar.iter().all(|c| *c < 24),
+        "letterbox is black: {bar:?}"
+      );
+    }
+    let middle = frame.get_pixel(32, 32).0;
+    assert!(
+      middle[0] > 150 && middle[1] < 60 && middle[2] < 60,
+      "photo pixels survive: {middle:?}"
+    );
     fs::remove_dir_all(&dir).unwrap();
   }
 }

@@ -14,6 +14,7 @@ Then open `http://<host>:8124/` on the display and put the browser fullscreen (o
 | --- | --- | --- |
 | `PHOTO_ROOT` | `photos` | root of the photo tree; subfolders are walked recursively |
 | `PHOTO_WIDTH` / `PHOTO_HEIGHT` | `1024` / `768` | size every photo is rendered at |
+| `PHOTO_QUALITY` | `85` | JPEG quality of the frame, 1-100 |
 | `PHOTO_INTERVAL` | `10` | seconds each photo stays up |
 | `PHOTO_PAUSE` | `120` | seconds the slideshow holds after a manual swipe |
 | `PHOTO_SEED` | `0` | salt for the display order |
@@ -22,7 +23,9 @@ The first positional argument is the listen address (default `0.0.0.0:8124`).
 
 ## How it works
 
-**Photos render on the server.** The server decodes the photo, applies EXIF orientation, scales it to fit the frame and centres it on black. What goes over the wire is a small header (index, width, height) and then `width * height` RGBA pixels, which the browser drops straight into an `ImageData` and blits. A 1024x768 frame is about 3 MB per slide — fine over wifi, and the reason the frame size is configurable. A retina display wants `PHOTO_WIDTH=2048 PHOTO_HEIGHT=1536`, at four times the traffic.
+**Photos render on the server.** The server decodes the photo, applies EXIF orientation, scales it to fit the frame, centres it on black, and encodes the result as a JPEG. What goes over the wire is the photo's index and then that JPEG, which the browser hands to an `Image` and blits with `drawImage` — the page never touches pixels itself. Raw pixels would be four bytes each, 3 MB a slide at 1024x768; the same frame as a JPEG is roughly 100-200 KB for a typical photo, which is why a retina display can afford `PHOTO_WIDTH=2048 PHOTO_HEIGHT=1536` too.
+
+**Why JPEG and not gzip.** The frame is photographic, so deflate finds almost nothing to remove — a few percent on raw pixels, and it would also need a decompressor the display may not have. JPEG drops the high-frequency detail the eye cannot see and gets 15-30x smaller, and the browser decodes it natively, off the main thread, on an image a twentieth of the size. The cost is a second lossy pass on an already-scaled frame, which at quality 85 is invisible at normal viewing distance.
 
 **The order is deterministic but random.** Each photo's position comes from an FNV-1a hash of its path, salted by `PHOTO_SEED`, instead of a shuffle. The same tree always produces the same order, so paging back and forth always lands on the photo that was showing, and a new photo only inserts itself where its hash lands — every other photo keeps its relative place. Changing the seed reshuffles everything.
 
@@ -37,14 +40,15 @@ The first positional argument is the listen address (default `0.0.0.0:8124`).
 - `src/main.rs` — config, scan, bind, accept loop
 - `src/config.rs` — environment settings
 - `src/library.rs` — recursive scan and the deterministic order
-- `src/frame.rs` — decode, scale, letterbox, serialise a frame
+- `src/frame.rs` — decode, scale, letterbox, encode a frame
 - `src/protocol.rs` — wire messages and the internal command enum
 - `src/slideshow.rs` — the single shared slideshow clock
 - `src/ws.rs` — HTTP + websocket plumbing and static files
-- `client/` — the canvas page
+- `client/` — the canvas page: black, then the photo, then `drawOverlays()` for anything else you want on top
 
 ## Notes
 
 - The tree is scanned once at startup; restart to pick up new photos.
 - Dotfiles and dotfolders are ignored (thumbnails, resource forks, sync metadata).
 - Supported: jpg, jpeg, png, webp, gif.
+- Every slide is a fresh JPEG encode of the scaled frame, so `PHOTO_QUALITY` above 90 is only worth it if you can see artefacts at your viewing distance.

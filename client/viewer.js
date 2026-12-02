@@ -4,9 +4,10 @@
 // Photo frame client.
 //
 // The server decodes, scales and letterboxes each photo, then sends the
-// finished RGBA pixels over the websocket. Nothing here ever downloads a
-// photo file: the page only holds the handful of frames the server has
-// sent, so a library of thousands of photos costs a few megabytes.
+// finished frame as a JPEG over the websocket. Nothing here ever
+// downloads a photo file: the page only holds the handful of frames the
+// server has sent, so a library of thousands of photos costs a few
+// megabytes.
 //
 // The server also owns the slideshow: it decides which photo is up, how
 // long a swipe holds it, and sends the next frame before it is needed.
@@ -26,35 +27,49 @@ const SWIPE = 40;
 // How long to wait for the current frame before asking for it again.
 const SYNC_AFTER = 2000;
 
-// Frame header: index, width, height, little endian.
-const HEADER = 8;
+// Frame header: the photo's index, little endian.
+const HEADER = 4;
 
 let view = { index: 0, total: 0, paused: false };
 let loaded = false; // true once the server has said what it has
-let cache = new Map(); // photo index -> canvas holding its pixels
+let cache = new Map(); // photo index -> decoded frame
 let shown = -1; // index painted right now
 let socket = null;
 let syncTimer = 0;
 
 // ---------------------------------------------------------------
 // Drawing
+//
+// One canvas, repainted top to bottom: black, then the photo, then
+// whatever sits over it. Coordinates are CSS pixels because the canvas
+// transform scales by DPR, so a 24px caption is 24px on screen.
 // ---------------------------------------------------------------
 
+let W = 1;
+let H = 1;
+
 function resize() {
-  const width = Math.max(1, Math.round(window.innerWidth * DPR));
-  const height = Math.max(1, Math.round(window.innerHeight * DPR));
-  if (canvas.width !== width || canvas.height !== height) {
-    canvas.width = width;
-    canvas.height = height;
+  W = Math.max(1, window.innerWidth);
+  H = Math.max(1, window.innerHeight);
+  const backingWidth = Math.round(W * DPR);
+  const backingHeight = Math.round(H * DPR);
+  if (canvas.width !== backingWidth || canvas.height !== backingHeight) {
+    canvas.width = backingWidth;
+    canvas.height = backingHeight;
   }
+  // Setting the size resets the transform, so reapply it every time.
+  g.setTransform(DPR, 0, 0, DPR, 0, 0);
   paint();
 }
 
 function paint() {
-  const width = canvas.width;
-  const height = canvas.height;
   g.fillStyle = '#000000';
-  g.fillRect(0, 0, width, height);
+  g.fillRect(0, 0, W, H);
+  drawPhoto();
+  drawOverlays();
+}
+
+function drawPhoto() {
   const frame = cache.get(shown);
   if (!frame) {
     if (loaded && view.total === 0) hint('No photos');
@@ -62,18 +77,25 @@ function paint() {
   }
   // One uniform scale, centred: the frame keeps the shape the server
   // gave it, so nothing is ever stretched.
-  const scale = Math.min(width / frame.width, height / frame.height);
-  const w = frame.width * scale;
-  const h = frame.height * scale;
-  g.drawImage(frame, (width - w) / 2, (height - h) / 2, w, h);
+  const frameWidth = frame.naturalWidth;
+  const frameHeight = frame.naturalHeight;
+  const scale = Math.min(W / frameWidth, H / frameHeight);
+  const w = frameWidth * scale;
+  const h = frameHeight * scale;
+  g.drawImage(frame, (W - w) / 2, (H - h) / 2, w, h);
 }
+
+// Everything that is not the photo goes here, drawn over it: captions, a
+// clock, a border, a fade. It runs on every repaint, so keep it cheap;
+// anything animated can call paint() from its own loop.
+function drawOverlays() {}
 
 function hint(text) {
   g.fillStyle = '#555555';
-  g.font = Math.round(canvas.height / 26) + 'px system-ui, sans-serif';
+  g.font = Math.round(H / 26) + 'px system-ui, sans-serif';
   g.textAlign = 'center';
   g.textBaseline = 'middle';
-  g.fillText(text, canvas.width / 2, canvas.height / 2);
+  g.fillText(text, W / 2, H / 2);
 }
 
 // ---------------------------------------------------------------
@@ -81,29 +103,26 @@ function hint(text) {
 // ---------------------------------------------------------------
 
 function onFrame(buffer) {
-  if (buffer.byteLength < HEADER) return;
-  const head = new DataView(buffer);
-  const index = head.getUint32(0, true);
-  const width = head.getUint16(4, true);
-  const height = head.getUint16(6, true);
-  const bytes = width * height * 4;
-  if (width === 0 || height === 0) return;
-  if (buffer.byteLength < HEADER + bytes) return;
+  if (buffer.byteLength <= HEADER) return;
+  const index = new DataView(buffer).getUint32(0, true);
 
-  // Land the pixels in an offscreen canvas once, then blit that canvas
-  // every time we draw: cheap on old hardware, unlike decoding per paint.
-  const pixels = new Uint8ClampedArray(buffer, HEADER, bytes);
-  const off = document.createElement('canvas');
-  off.width = width;
-  off.height = height;
-  off.getContext('2d').putImageData(
-    new ImageData(pixels, width, height), 0, 0);
-  cache.set(index, off);
-  trim();
-  if (index === view.index) {
-    shown = index;
-    paint();
-  }
+  // Hand the bytes to an Image so the browser's own decoder does the work
+  // off the main thread; drawImage then blits the decoded bitmap without
+  // a line of per-pixel JavaScript.
+  const blob = new Blob([buffer.slice(HEADER)], { type: 'image/jpeg' });
+  const url = URL.createObjectURL(blob);
+  const photo = new Image();
+  photo.onload = () => {
+    URL.revokeObjectURL(url);
+    cache.set(index, photo);
+    trim();
+    if (index === view.index) {
+      shown = index;
+      paint();
+    }
+  };
+  photo.onerror = () => URL.revokeObjectURL(url);
+  photo.src = url;
 }
 
 function distance(a, b) {

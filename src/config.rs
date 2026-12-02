@@ -11,6 +11,8 @@ pub struct Config {
   /// Size every photo is rendered at, in pixels.
   pub width: u32,
   pub height: u32,
+  /// JPEG quality of the rendered frame, 1-100.
+  pub quality: u8,
   /// How long a photo stays up before the slideshow moves on.
   pub interval: Duration,
   /// How long a manual swipe keeps the slideshow paused.
@@ -45,10 +47,11 @@ impl Config {
       root: PathBuf::from(
         get("PHOTO_ROOT").unwrap_or_else(|| "photos".to_string()),
       ),
-      // The frame size is the whole transfer cost: one slide ships
-      // width * height * 4 bytes of pixels.
+      // The frame size and quality are the whole transfer cost: one
+      // slide is a single JPEG of width x height pixels.
       width: number("PHOTO_WIDTH", 1024).clamp(1, 4096) as u32,
       height: number("PHOTO_HEIGHT", 768).clamp(1, 4096) as u32,
+      quality: number("PHOTO_QUALITY", 85).clamp(1, 100) as u8,
       interval: Duration::from_secs(
         number("PHOTO_INTERVAL", 10).max(1),
       ),
@@ -76,6 +79,7 @@ mod tests {
     let cfg = parse(&[]);
     assert_eq!(cfg.root, PathBuf::from("photos"));
     assert_eq!((cfg.width, cfg.height), (1024, 768));
+    assert_eq!(cfg.quality, 85);
     assert_eq!(cfg.interval, Duration::from_secs(10));
     assert_eq!(cfg.pause, Duration::from_secs(120));
     assert_eq!(cfg.seed, 0);
@@ -86,12 +90,14 @@ mod tests {
     let cfg = parse(&[
       ("PHOTO_ROOT", "/mnt/photos"),
       ("PHOTO_WIDTH", "800"),
+      ("PHOTO_QUALITY", "70"),
       ("PHOTO_INTERVAL", "3"),
       ("PHOTO_PAUSE", "30"),
       ("PHOTO_SEED", "42"),
     ]);
     assert_eq!(cfg.root, PathBuf::from("/mnt/photos"));
     assert_eq!((cfg.width, cfg.height), (800, 768));
+    assert_eq!(cfg.quality, 70);
     assert_eq!(cfg.interval, Duration::from_secs(3));
     assert_eq!(cfg.pause, Duration::from_secs(30));
     assert_eq!(cfg.seed, 42);
@@ -104,5 +110,11 @@ mod tests {
     assert_eq!(cfg.width, 1024);
     // A zero interval would spin the slideshow; one second is the floor.
     assert_eq!(cfg.interval, Duration::from_secs(1));
+  }
+
+  #[test]
+  fn quality_stays_encodable() {
+    assert_eq!(parse(&[("PHOTO_QUALITY", "0")]).quality, 1);
+    assert_eq!(parse(&[("PHOTO_QUALITY", "500")]).quality, 100);
   }
 }
