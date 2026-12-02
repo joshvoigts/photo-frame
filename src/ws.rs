@@ -1,0 +1,313 @@
+use crate::protocol::{parse_client_msg, ClientMsg, Command};
+use futures_channel::mpsc::{unbounded, UnboundedSender};
+use futures_util::{future, pin_mut, StreamExt};
+use std::io;
+use tokio::fs;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio_tungstenite::tungstenite::{
+  handshake::derive_accept_key,
+  protocol::{Message, Role},
+};
+use tokio_tungstenite::WebSocketStream;
+
+/// Routes one accepted connection: serve static files or upgrade to
+/// WebSocket.
+pub async fn handle_connection(
+  mut stream: TcpStream,
+  cmds: UnboundedSender<Command>,
+) {
+  let head = match read_head(&mut stream).await {
+    Ok(head) => head,
+    Err(_) => return,
+  };
+  match request_path(&head) {
+    Some(path) if eq_bytes(path, b"/ws") => {
+      let _ = handle_ws(stream, &head[..], cmds).await;
+    }
+    Some(path) => {
+      let _ = serve_static(&mut stream, path).await;
+    }
+    None => {}
+  }
+}
+
+/// Reads the HTTP request head (up to `\r\n\r\n`), truncated at 8 KiB.
+async fn read_head(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
+  let mut buf = vec![0; 1024];
+  let mut head = Vec::new();
+  loop {
+    let read = stream.read(&mut buf).await?;
+    if read == 0 {
+      break;
+    }
+    head.extend(&buf[..read]);
+    if find_head_end(&head).is_some() || head.len() > 8192 {
+      break;
+    }
+  }
+  Ok(head)
+}
+
+async fn handle_ws(
+  mut stream: TcpStream,
+  head: &[u8],
+  cmds: UnboundedSender<Command>,
+) -> io::Result<()> {
+  match header_value(head, b"Sec-WebSocket-Key") {
+    None => {
+      // Not an upgrade request: answer with a plain 400 and close.
+      let mut resp = Vec::new();
+      resp.extend(
+        b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+      );
+      stream.write_all(&resp).await?;
+      stream.flush().await?;
+      return Ok(());
+    }
+    Some(key) => {
+      let accept = derive_accept_key(key);
+      let mut resp = Vec::new();
+      resp.extend(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: ");
+      resp.extend(accept.as_bytes());
+      resp.extend(b"\r\n\r\n");
+      stream.write_all(&resp).await?;
+      stream.flush().await?;
+    }
+  }
+
+  let ws =
+    WebSocketStream::from_raw_socket(stream, Role::Server, None)
+      .await;
+  client_loop(ws, cmds).await;
+  Ok(())
+}
+
+/// Runs the read/write loops for one connected display.
+async fn client_loop(
+  ws: WebSocketStream<TcpStream>,
+  cmds: UnboundedSender<Command>,
+) {
+  let (write, read) = ws.split();
+  let (tx, rx) = unbounded::<Message>();
+
+  // Joining hands the slideshow our outbound channel; everything the
+  // client receives is written from here.
+  cmds.unbounded_send(Command::Join(tx.clone())).ok();
+
+  let inbound = read.for_each(|item| async {
+    match item {
+      Ok(msg) if msg.is_text() => {
+        match parse_client_msg(msg.to_text().unwrap_or_default()) {
+          Some(ClientMsg::Step { delta }) => {
+            cmds.unbounded_send(Command::Step(delta)).ok();
+          }
+          Some(ClientMsg::Sync) => {
+            cmds.unbounded_send(Command::Sync(tx.clone())).ok();
+          }
+          None => {}
+        }
+      }
+      Ok(_) => {}
+      Err(_) => {}
+    }
+  });
+
+  let outbound = rx.map(Ok).forward(write);
+
+  pin_mut!(inbound, outbound);
+  future::select(inbound, outbound).await;
+}
+
+async fn serve_static(
+  stream: &mut TcpStream,
+  path: &[u8],
+) -> io::Result<()> {
+  let (ctype, file) = match path {
+    b"/" | b"/index.html" => {
+      ("text/html; charset=utf-8", "client/index.html")
+    }
+    b"/style.css" => ("text/css", "client/style.css"),
+    b"/viewer.js" => ("application/javascript", "client/viewer.js"),
+    _ => return serve_404(stream).await,
+  };
+  match fs::read(file).await {
+    Ok(body) => {
+      write_http_response(stream, "200 OK", ctype, &body).await
+    }
+    Err(_) => serve_404(stream).await,
+  }
+}
+
+async fn serve_404(stream: &mut TcpStream) -> io::Result<()> {
+  write_http_response(stream, "404 Not Found", "text/plain", b"")
+    .await
+}
+
+async fn write_http_response(
+  stream: &mut TcpStream,
+  status: &str,
+  ctype: &str,
+  body: &[u8],
+) -> io::Result<()> {
+  let mut resp = Vec::new();
+  resp.extend(
+    format!(
+      "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+      body.len(),
+    )
+    .as_bytes(),
+  );
+  resp.extend(body);
+  stream.write_all(&resp).await?;
+  stream.flush().await?;
+  Ok(())
+}
+
+fn request_path(head: &[u8]) -> Option<&[u8]> {
+  let mut a = 0;
+  while a < head.len() && head[a] != b' ' {
+    a += 1;
+  }
+  if a >= head.len() {
+    return None;
+  }
+  let mut b = a + 1;
+  while b < head.len()
+    && head[b] != b' '
+    && head[b] != b'\r'
+    && head[b] != b'\n'
+  {
+    b += 1;
+  }
+  Some(&head[a + 1..b])
+}
+
+fn find_head_end(head: &[u8]) -> Option<usize> {
+  let mut i = 0;
+  while i + 3 < head.len() {
+    if head[i] == b'\r'
+      && head[i + 1] == b'\n'
+      && head[i + 2] == b'\r'
+      && head[i + 3] == b'\n'
+    {
+      return Some(i + 4);
+    }
+    i += 1;
+  }
+  None
+}
+
+fn header_value<'a>(
+  head: &'a [u8],
+  name: &'a [u8],
+) -> Option<&'a [u8]> {
+  let mut i = 0;
+  // Skip the request line, including its terminator.
+  while i < head.len() && head[i] != b'\n' {
+    i += 1;
+  }
+  if i < head.len() {
+    i += 1;
+  }
+  while i < head.len() {
+    let mut j = i;
+    while j < head.len() && head[j] != b'\r' && head[j] != b'\n' {
+      j += 1;
+    }
+    if j == i {
+      break;
+    }
+    let line = &head[i..j];
+    let mut colon = 0;
+    while colon < line.len() && line[colon] != b':' {
+      colon += 1;
+    }
+    if colon < line.len() {
+      let header = &line[..colon];
+      if eq_ignore_case_ascii(header, name) {
+        return Some(trim(&line[colon + 1..line.len()]));
+      }
+    }
+    i = j;
+    while i < head.len() && (head[i] == b'\r' || head[i] == b'\n') {
+      i += 1;
+    }
+  }
+  None
+}
+
+fn trim(s: &[u8]) -> &[u8] {
+  let mut start = 0;
+  let mut end = s.len();
+  while start < end && (s[start] == b' ' || s[start] == b'\t') {
+    start += 1;
+  }
+  while end > start && (s[end - 1] == b' ' || s[end - 1] == b'\t') {
+    end -= 1;
+  }
+  &s[start..end]
+}
+
+fn eq_bytes(a: &[u8], b: &[u8]) -> bool {
+  a.len() == b.len() && eq_ignore_case_ascii(a, b)
+}
+
+fn eq_ignore_case_ascii(a: &[u8], b: &[u8]) -> bool {
+  if a.len() != b.len() {
+    return false;
+  }
+  let mut i = 0;
+  while i < a.len() {
+    if lower(a[i]) != lower(b[i]) {
+      return false;
+    }
+    i += 1;
+  }
+  true
+}
+
+fn lower(byte: u8) -> u8 {
+  if (65..=90).contains(&byte) {
+    byte + 32
+  } else {
+    byte
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  const WS_REQ: &[u8] = b"GET /ws HTTP/1.1\r\nHost: localhost:8124\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+  const STATIC_REQ: &[u8] =
+    b"GET /viewer.js HTTP/1.1\r\nHost: localhost:8124\r\n\r\n";
+
+  #[test]
+  fn parses_ws_request_path() {
+    assert_eq!(request_path(WS_REQ), Some(&b"/ws"[..]));
+  }
+
+  #[test]
+  fn parses_static_request_path() {
+    assert_eq!(request_path(STATIC_REQ), Some(&b"/viewer.js"[..]));
+  }
+
+  #[test]
+  fn finds_websocket_key() {
+    assert_eq!(
+      header_value(WS_REQ, b"Sec-WebSocket-Key"),
+      Some(&b"dGhlIHNhbXBsZSBub25jZQ=="[..])
+    );
+  }
+
+  #[test]
+  fn missing_key_is_none() {
+    assert_eq!(header_value(STATIC_REQ, b"Sec-WebSocket-Key"), None);
+  }
+
+  #[test]
+  fn finds_head_terminator() {
+    assert_eq!(find_head_end(STATIC_REQ), Some(STATIC_REQ.len()));
+  }
+}

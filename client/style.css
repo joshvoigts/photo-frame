@@ -1,0 +1,24 @@
+html,
+body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: #000;
+  /* The canvas owns every gesture: no scrolling, no pinch zoom, no
+     long-press menu, no rubber-band bounce. */
+  touch-action: none;
+  overscroll-behavior: none;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+  -webkit-touch-callout: none;
+}
+
+#photo {
+  display: block;
+  width: 100%;
+  height: 100%;
+  background: #000;
+}

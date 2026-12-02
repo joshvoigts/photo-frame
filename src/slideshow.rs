@@ -1,0 +1,475 @@
+use crate::config::Config;
+use crate::frame;
+use crate::library::Library;
+use crate::protocol::{state, welcome, Command, SlideState};
+use futures_channel::mpsc::{UnboundedReceiver, UnboundedSender};
+use std::{
+  collections::{HashMap, HashSet},
+  time::{Duration, Instant},
+};
+use tokio::time::{interval, MissedTickBehavior};
+use tokio_tungstenite::tungstenite::{protocol::Message, Bytes};
+
+/// How often the loop compares the clock against the slideshow's timers.
+const TICK: Duration = Duration::from_millis(200);
+
+/// Frames kept rendered either side of the current photo, so a swipe in
+/// either direction paints immediately.
+const KEEP: i64 = 1;
+
+/// Messages a client may be behind before we stop queueing frames for it.
+const BACKLOG: usize = 2;
+
+/// The slideshow is one shared clock: one index, two timers and a cache of
+/// rendered frames that every connected display draws from. Timing is
+/// derived from two instants — when the current photo went up, and when a
+/// manual pause ends — so there is no per-client state to keep in sync.
+pub struct Slideshow {
+  cfg: Config,
+  library: Library,
+  /// Where render tasks report back to.
+  cmds: UnboundedSender<Command>,
+  index: usize,
+  /// When the current photo went up. The next automatic advance is one
+  /// interval later.
+  changed_at: Instant,
+  /// When a manual pause ends, or None while the slideshow runs.
+  resume_at: Option<Instant>,
+  /// Rendered frames by index, each ready to send as-is.
+  frames: HashMap<usize, Bytes>,
+  /// Photos that failed to decode, so they are skipped rather than
+  /// retried on every tick.
+  failed: HashSet<usize>,
+  /// The index being rendered right now, if any.
+  preparing: Option<usize>,
+  clients: Vec<UnboundedSender<Message>>,
+}
+
+/// What the clock says the slideshow owes the clients.
+#[derive(Debug, PartialEq, Eq)]
+enum Beat {
+  Nothing,
+  /// The manual pause ran out: start a fresh interval.
+  Resume,
+  /// A full interval elapsed: show the next photo.
+  Advance,
+}
+
+impl Slideshow {
+  pub fn new(
+    cfg: Config,
+    library: Library,
+    cmds: UnboundedSender<Command>,
+  ) -> Slideshow {
+    Slideshow {
+      cfg,
+      library,
+      cmds,
+      index: 0,
+      changed_at: Instant::now(),
+      resume_at: None,
+      frames: HashMap::new(),
+      failed: HashSet::new(),
+      preparing: None,
+      clients: Vec::new(),
+    }
+  }
+
+  fn state(&self) -> SlideState {
+    SlideState {
+      index: self.index as u32,
+      total: self.library.len() as u32,
+      interval_ms: self.cfg.interval.as_millis() as u64,
+      paused: self.resume_at.is_some(),
+    }
+  }
+
+  /// The index `delta` photos away, wrapping in both directions.
+  fn wrap(&self, delta: i64) -> usize {
+    let len = self.library.len() as i64;
+    if len == 0 {
+      return 0;
+    }
+    (self.index as i64 + delta).rem_euclid(len) as usize
+  }
+
+  /// True once this photo is on hand, or known to be unusable.
+  fn ready(&self, index: usize) -> bool {
+    self.frames.contains_key(&index) || self.failed.contains(&index)
+  }
+
+  fn beat(&self, now: Instant) -> Beat {
+    match self.resume_at {
+      Some(resume) if now >= resume => Beat::Resume,
+      Some(_) => Beat::Nothing,
+      None if now >= self.changed_at + self.cfg.interval => {
+        Beat::Advance
+      }
+      None => Beat::Nothing,
+    }
+  }
+
+  /// Moves the slideshow and drops frames nobody will ask for again.
+  fn move_to(&mut self, delta: i64, now: Instant) {
+    if self.library.is_empty() {
+      return;
+    }
+    self.index = self.wrap(delta);
+    self.changed_at = now;
+    let keep: Vec<usize> =
+      (-KEEP..=KEEP).map(|d| self.wrap(d)).collect();
+    self.frames.retain(|index, _| keep.contains(index));
+  }
+
+  /// The interval elapsed on its own, so show the next photo.
+  fn auto_advance(&mut self, now: Instant) {
+    self.move_to(1, now);
+    self.publish_state();
+    self.publish_frame();
+  }
+
+  /// A swipe moved the photo, so hold the slideshow long enough to look
+  /// around without it moving again.
+  fn step(&mut self, delta: i64, now: Instant) {
+    self.move_to(delta, now);
+    self.resume_at = Some(now + self.cfg.pause);
+    self.publish_state();
+    self.publish_frame();
+  }
+
+  /// The pause expired: start a fresh interval, so the photo the viewer
+  /// stopped on gets its full time on screen.
+  fn resume(&mut self, now: Instant) {
+    self.resume_at = None;
+    self.changed_at = now;
+    self.publish_state();
+  }
+
+  fn join(&mut self, tx: UnboundedSender<Message>) {
+    let _ = tx.unbounded_send(welcome(self.state()));
+    if let Some(frame) = self.frames.get(&self.index) {
+      let _ = tx.unbounded_send(Message::binary(frame.clone()));
+    }
+    self.clients.push(tx);
+  }
+
+  fn sync(&mut self, tx: UnboundedSender<Message>) {
+    if let Some(frame) = self.frames.get(&self.index) {
+      let _ = tx.unbounded_send(Message::binary(frame.clone()));
+    }
+  }
+
+  fn prepared(&mut self, index: usize, frame: Bytes) {
+    if self.preparing == Some(index) {
+      self.preparing = None;
+    }
+    self.frames.insert(index, frame);
+    if index == self.index {
+      self.publish_frame();
+    }
+  }
+
+  fn failed(&mut self, index: usize, now: Instant) {
+    if self.preparing == Some(index) {
+      self.preparing = None;
+    }
+    self.failed.insert(index);
+    // A broken photo must not wedge the frame on black, so move past it.
+    if index == self.index && self.failed.len() < self.library.len() {
+      self.move_to(1, now);
+      self.publish_state();
+      self.publish_frame();
+    }
+  }
+
+  fn publish_state(&mut self) {
+    let msg = state(self.state());
+    self
+      .clients
+      .retain(|tx| tx.unbounded_send(msg.clone()).is_ok());
+  }
+
+  fn publish_frame(&mut self) {
+    let Some(frame) = self.frames.get(&self.index).cloned() else {
+      return;
+    };
+    let msg = Message::binary(frame);
+    self.clients.retain(|tx| {
+      // A display that is still draining earlier frames would otherwise
+      // pile up megabytes while it is asleep or off the network. It asks
+      // for the current frame itself once it catches up, so skipping is
+      // safe; a dead channel is dropped.
+      if tx.len() > BACKLOG {
+        return true;
+      }
+      tx.unbounded_send(msg.clone()).is_ok()
+    });
+  }
+
+  /// Keeps exactly one render in flight, most useful first: the current
+  /// photo, then the next (so it is ready before the interval ends), then
+  /// the previous (so a swipe back is instant).
+  fn prepare(&mut self) {
+    if self.preparing.is_some() || self.library.is_empty() {
+      return;
+    }
+    let wanted = [0, 1, -1]
+      .into_iter()
+      .map(|delta| self.wrap(delta))
+      .find(|index| !self.ready(*index));
+    let Some(index) = wanted else {
+      return;
+    };
+    self.preparing = Some(index);
+    let path = self.library.path(index).to_path_buf();
+    let (width, height) = (self.cfg.width, self.cfg.height);
+    let cmds = self.cmds.clone();
+    // Decoding and scaling a full-size photo is far too slow for the
+    // async loop, so it happens on a blocking thread and reports back.
+    tokio::task::spawn_blocking(move || {
+      let cmd =
+        match frame::render(&path, index as u32, width, height) {
+          Ok(frame) => Command::Prepared(index, frame),
+          Err(err) => {
+            eprintln!("skipping {}: {err}", path.display());
+            Command::Failed(index)
+          }
+        };
+      cmds.unbounded_send(cmd).ok();
+    });
+  }
+
+  pub fn handle(&mut self, cmd: Command) {
+    let now = Instant::now();
+    match cmd {
+      Command::Join(tx) => self.join(tx),
+      Command::Step(delta) => self.step(i64::from(delta), now),
+      Command::Sync(tx) => self.sync(tx),
+      Command::Prepared(index, frame) => self.prepared(index, frame),
+      Command::Failed(index) => self.failed(index, now),
+    }
+    self.prepare();
+  }
+
+  pub fn tick(&mut self, now: Instant) {
+    match self.beat(now) {
+      Beat::Nothing => {}
+      Beat::Resume => self.resume(now),
+      Beat::Advance => self.auto_advance(now),
+    }
+    self.prepare();
+  }
+}
+
+pub async fn slideshow_loop(
+  mut rx: UnboundedReceiver<Command>,
+  cmds: UnboundedSender<Command>,
+  cfg: Config,
+  library: Library,
+) {
+  let mut show = Slideshow::new(cfg, library, cmds);
+  show.prepare();
+  let mut ticker = interval(TICK);
+  ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+  loop {
+    tokio::select! {
+      Ok(cmd) = rx.recv() => show.handle(cmd),
+      _ = ticker.tick() => show.tick(Instant::now()),
+    }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use futures_channel::mpsc::unbounded;
+  use std::fs;
+
+  /// A slideshow over `count` photos that never actually exist: the pure
+  /// timing logic never reads them.
+  fn slideshow(name: &str, count: usize) -> Slideshow {
+    let dir = std::env::temp_dir().join(format!(
+      "photo-frame-show-{}-{name}",
+      std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    for index in 0..count {
+      fs::write(dir.join(format!("{index}.jpg")), b"x").unwrap();
+    }
+    let library = Library::scan(&dir, 0).unwrap();
+    fs::remove_dir_all(&dir).unwrap();
+    let cfg = Config::parse("0.0.0.0:0".to_string(), |_| None);
+    Slideshow::new(cfg, library, unbounded().0)
+  }
+
+  #[test]
+  fn a_swipe_moves_and_pauses() {
+    let mut show = slideshow("swipe", 3);
+    let now = Instant::now();
+    show.step(-1, now);
+    assert_eq!(
+      show.index, 2,
+      "paging back from the first photo wraps"
+    );
+    assert!(show.state().paused);
+    assert_eq!(
+      show.beat(now + Duration::from_secs(1)),
+      Beat::Nothing,
+      "no automatic advance while the viewer is looking around"
+    );
+  }
+
+  #[test]
+  fn the_pause_runs_out_then_a_full_interval_passes() {
+    let mut show = slideshow("pause", 3);
+    let now = Instant::now();
+    show.step(1, now);
+    let resume = now + show.cfg.pause;
+    assert_eq!(
+      show.beat(resume - Duration::from_millis(1)),
+      Beat::Nothing
+    );
+    assert_eq!(show.beat(resume), Beat::Resume);
+    show.resume(resume);
+    assert!(!show.state().paused);
+    assert_eq!(
+      show
+        .beat(resume + show.cfg.interval - Duration::from_millis(1)),
+      Beat::Nothing,
+      "the photo the viewer stopped on gets its full time"
+    );
+    assert_eq!(show.beat(resume + show.cfg.interval), Beat::Advance);
+  }
+
+  #[test]
+  fn an_untouched_slideshow_advances_once_per_interval() {
+    let mut show = slideshow("auto", 3);
+    let now = Instant::now();
+    assert_eq!(show.beat(now + show.cfg.interval), Beat::Advance);
+    show.auto_advance(now + show.cfg.interval);
+    assert_eq!(show.index, 1);
+    assert!(!show.state().paused);
+    assert_eq!(
+      show.beat(now + show.cfg.interval),
+      Beat::Nothing,
+      "the clock restarted when the photo changed"
+    );
+  }
+
+  #[test]
+  fn wrapping_works_both_ways() {
+    let mut show = slideshow("wrap", 3);
+    show.move_to(1, Instant::now());
+    show.move_to(1, Instant::now());
+    assert_eq!(show.index, 2);
+    show.move_to(1, Instant::now());
+    assert_eq!(
+      show.index, 0,
+      "the last photo leads back to the first"
+    );
+    show.move_to(-1, Instant::now());
+    assert_eq!(show.index, 2);
+  }
+
+  #[test]
+  fn an_empty_library_stays_put() {
+    let mut show = slideshow("empty", 0);
+    let now = Instant::now();
+    show.step(1, now);
+    assert_eq!(show.index, 0);
+    assert_eq!(show.state().total, 0);
+  }
+
+  #[test]
+  fn frames_far_from_the_current_photo_are_dropped() {
+    let mut show = slideshow("cache", 6);
+    for index in 0..6 {
+      show.frames.insert(index, Bytes::from_static(b"f"));
+    }
+    show.move_to(1, Instant::now());
+    let mut kept: Vec<usize> = show.frames.keys().copied().collect();
+    kept.sort();
+    assert_eq!(
+      kept,
+      vec![0, 1, 2],
+      "only prev, current and next stay"
+    );
+  }
+
+  /// The whole pipeline through the command channel: a display joins,
+  /// gets the state, then real pixels, then pages with a swipe.
+  #[tokio::test]
+  async fn a_display_gets_state_then_pixels() {
+    use crate::frame::HEADER;
+    use image::{Rgb, RgbImage};
+
+    let dir = std::env::temp_dir()
+      .join(format!("photo-frame-pipe-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    for (name, color) in
+      [("a.png", [255, 0, 0]), ("b.png", [0, 0, 255])]
+    {
+      let mut photo = RgbImage::new(8, 8);
+      for pixel in photo.pixels_mut() {
+        *pixel = Rgb(color);
+      }
+      photo.save(dir.join(name)).unwrap();
+    }
+    let library = Library::scan(&dir, 0).unwrap();
+    assert_eq!(library.len(), 2);
+    let cfg = Config::parse("0.0.0.0:0".to_string(), |_| None);
+    let (cmds, rx) = unbounded();
+    let (tx, mut display) = unbounded::<Message>();
+    tokio::spawn(slideshow_loop(rx, cmds.clone(), cfg, library));
+
+    cmds.unbounded_send(Command::Join(tx)).unwrap();
+    let welcome = display.recv().await.unwrap();
+    let text = welcome.to_text().unwrap();
+    assert!(text.contains("\"type\":\"welcome\""), "{text}");
+    assert!(text.contains("\"total\":2"), "{text}");
+
+    // The first frame lands once the render thread finishes it.
+    let frame = next_frame(&mut display).await;
+    assert_eq!(frame.len(), HEADER + 1024 * 768 * 4);
+    assert_eq!(
+      u32::from_le_bytes(frame[0..4].try_into().unwrap()),
+      0
+    );
+    assert_eq!(
+      u16::from_le_bytes(frame[4..6].try_into().unwrap()),
+      1024
+    );
+
+    // A swipe moves the photo and holds the slideshow.
+    cmds.unbounded_send(Command::Step(1)).unwrap();
+    let state = next_text(&mut display).await;
+    assert!(state.contains("\"index\":1"), "{state}");
+    assert!(state.contains("\"paused\":true"), "{state}");
+
+    fs::remove_dir_all(&dir).unwrap();
+  }
+
+  async fn next_frame(
+    display: &mut UnboundedReceiver<Message>,
+  ) -> Bytes {
+    loop {
+      let msg = display.recv().await.unwrap();
+      if msg.is_binary() {
+        return msg.into_data();
+      }
+    }
+  }
+
+  async fn next_text(
+    display: &mut UnboundedReceiver<Message>,
+  ) -> String {
+    loop {
+      let msg = display.recv().await.unwrap();
+      if msg.is_text() {
+        return msg.to_text().unwrap().to_string();
+      }
+    }
+  }
+}

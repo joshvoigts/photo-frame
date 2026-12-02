@@ -1,0 +1,122 @@
+use futures_channel::mpsc::UnboundedSender;
+use serde::{Deserialize, Serialize};
+use tokio_tungstenite::tungstenite::{protocol::Message, Bytes};
+
+/// Everything a client needs to draw the right photo. It rides on both
+/// the welcome and every later update, so a client never has to infer
+/// where the slideshow is.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlideState {
+  /// Position in the deterministic photo order.
+  pub index: u32,
+  /// Size of the library, so the client can wrap when paging.
+  pub total: u32,
+  /// Milliseconds per slide.
+  pub interval_ms: u64,
+  /// True while a manual swipe holds the slideshow.
+  pub paused: bool,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type")]
+pub enum ServerMsg {
+  /// Sent once on connect, carrying the same state as every update.
+  #[serde(rename = "welcome")]
+  Welcome { state: SlideState },
+  #[serde(rename = "state")]
+  State { state: SlideState },
+}
+
+/// A message from a client.
+#[derive(Deserialize, Debug, PartialEq, Eq)]
+#[serde(tag = "type")]
+pub enum ClientMsg {
+  /// A swipe: move `delta` photos and hold the slideshow.
+  #[serde(rename = "step")]
+  Step { delta: i32 },
+  /// Re-send the current photo, after a reconnect or a dropped frame.
+  #[serde(rename = "sync")]
+  Sync,
+}
+
+/// Work flowing from connection tasks into the slideshow task.
+pub enum Command {
+  Join(UnboundedSender<Message>),
+  Step(i32),
+  /// A client lost its frame; reply on this channel only.
+  Sync(UnboundedSender<Message>),
+  /// A rendered frame came back from a blocking render task.
+  Prepared(usize, Bytes),
+  /// A photo could not be decoded and should be skipped.
+  Failed(usize),
+}
+
+pub fn encode(msg: &ServerMsg) -> Message {
+  Message::text(serde_json::to_string(msg).unwrap())
+}
+
+pub fn welcome(state: SlideState) -> Message {
+  encode(&ServerMsg::Welcome { state })
+}
+
+pub fn state(state: SlideState) -> Message {
+  encode(&ServerMsg::State { state })
+}
+
+pub fn parse_client_msg(text: &str) -> Option<ClientMsg> {
+  serde_json::from_str::<ClientMsg>(text).ok()
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn parses_a_swipe() {
+    assert_eq!(
+      parse_client_msg("{\"type\":\"step\",\"delta\":-1}"),
+      Some(ClientMsg::Step { delta: -1 })
+    );
+  }
+
+  #[test]
+  fn parses_a_sync_request() {
+    assert_eq!(
+      parse_client_msg("{\"type\":\"sync\"}"),
+      Some(ClientMsg::Sync)
+    );
+  }
+
+  #[test]
+  fn ignores_unknown_messages() {
+    assert_eq!(parse_client_msg("{\"type\":\"pause\"}"), None);
+    assert_eq!(parse_client_msg("not json"), None);
+  }
+
+  #[test]
+  fn state_carries_what_the_client_draws() {
+    let msg = state(SlideState {
+      index: 4,
+      total: 40,
+      interval_ms: 10_000,
+      paused: true,
+    });
+    let text = msg.to_text().unwrap().to_string();
+    assert!(text.contains("\"type\":\"state\""));
+    assert!(text.contains("\"index\":4"));
+    assert!(text.contains("\"total\":40"));
+    assert!(text.contains("\"paused\":true"));
+  }
+
+  #[test]
+  fn welcome_is_its_own_tag() {
+    let msg = welcome(SlideState {
+      index: 0,
+      total: 1,
+      interval_ms: 1,
+      paused: false,
+    });
+    let text = msg.to_text().unwrap().to_string();
+    assert!(text.contains("\"type\":\"welcome\""));
+  }
+}
