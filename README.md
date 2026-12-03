@@ -21,6 +21,20 @@ Then open `http://<host>:8124/` on the display and put the browser fullscreen (o
 
 The first positional argument is the listen address (default `127.0.0.1:8124`). Bind `0.0.0.0:8124` to serve other devices on the network.
 
+## As a service
+
+`example/photo-frame.service` is an example systemd *user* unit. Build a release binary, then:
+
+```
+mkdir -p ~/.config/systemd/user
+cp example/photo-frame.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now photo-frame
+loginctl enable-linger "$USER"
+```
+
+The unit sets `WorkingDirectory` to the checkout root, because the page files are read from `client/` relative to the working directory — run the binary from somewhere else and it serves 404s. `PHOTO_ROOT` defaults to `photos` inside that directory; set it in the unit to point at the real drive. `loginctl enable-linger` is what keeps a user service running with nobody logged in, which is the normal state for a wall display. Logs go to the journal: `journalctl --user -u photo-frame -f`.
+
 ## How it works
 
 **Photos render on the server.** The server decodes the photo, applies EXIF orientation, scales it to fit the frame, centres it on black, and encodes the result as a JPEG. What goes over the wire is the photo's index and then that JPEG, which the browser hands to an `Image` and blits with `drawImage` — the page never touches pixels itself. Raw pixels would be four bytes each, 3 MB a slide at 1024x768; the same frame as a JPEG is roughly 100-200 KB for a typical photo, which is why a retina display can afford `PHOTO_WIDTH=2048 PHOTO_HEIGHT=1536` too.
@@ -49,6 +63,7 @@ The first positional argument is the listen address (default `127.0.0.1:8124`). 
 - `src/slideshow.rs` — the single shared slideshow clock
 - `src/ws.rs` — HTTP + websocket plumbing and static files
 - `client/` — the canvas page: black, then the photo, then `drawOverlays()` for anything else you want on top
+- `example/photo-frame.service` — example systemd user unit
 
 ## Notes
 
