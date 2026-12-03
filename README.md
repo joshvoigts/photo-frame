@@ -8,7 +8,7 @@ A slideshow photo viewer for a wall-mounted display. A Rust server reads photos 
 cargo run --release
 ```
 
-Then open `http://<host>:8124/` on the display and put the browser fullscreen (on iOS, "Add to Home Screen" plus `apple-mobile-web-app-capable` gets you a chrome-free window). Run from the project root: the page files are served out of `client/`.
+Then open `http://<host>:8124/` on the display and put the browser fullscreen — see [Fullscreen on the display](#fullscreen-on-the-display). Run from the project root: the page files are served out of `client/`.
 
 | variable | default | meaning |
 | --- | --- | --- |
@@ -20,6 +20,20 @@ Then open `http://<host>:8124/` on the display and put the browser fullscreen (o
 | `PHOTO_SEED` | `0` | salt for the display order |
 
 The first positional argument is the listen address (default `127.0.0.1:8124`). Bind `0.0.0.0:8124` to serve other devices on the network.
+
+## Fullscreen on the display
+
+The page has no fullscreen button because iOS has nothing for one to call: Safari on iOS exposes no Fullscreen API before iOS 12, and from iOS 12 only for `<video>`. An iPad 2 on iOS 9.3 therefore cannot be put fullscreen from the page at all. The route is the home screen:
+
+1. Open `http://<host>:8124/` in Safari.
+2. Share ▸ Add to Home Screen.
+3. Launch it from that icon. `apple-mobile-web-app-capable` makes it open as a standalone window — no address bar, no toolbars — and it stays that way on every launch.
+
+The status bar is the only chrome left. `apple-mobile-web-app-status-bar-style` is `black` in `index.html`: an opaque 20px bar with a white clock, which reads as part of the frame. `black-translucent` instead runs the photo underneath a transparent bar — true full bleed, at the cost of a clock over a bright sky.
+
+Two more things belong to the setup, not the page. Settings ▸ Display & Brightness ▸ Auto-Lock ▸ Never, or the display sleeps mid-slide (`navigator.wakeLock` is iOS 16.4 and later). And Settings ▸ Accessibility ▸ Guided Access pins the iPad to the page once it is up: triple-click the Home button to lock it, again to leave. That is what stops a wall display wandering off into another app.
+
+On a desktop or a Linux kiosk none of this applies: launch the browser with `--kiosk` (Chromium) or `--start-fullscreen` (Firefox) and it never draws chrome in the first place.
 
 ## As a service
 
