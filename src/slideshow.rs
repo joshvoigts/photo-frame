@@ -116,6 +116,7 @@ impl Slideshow {
     }
     self.index = self.wrap(delta);
     self.changed_at = now;
+    println!("showing {} of {}", self.index + 1, self.library.len());
     let keep: Vec<usize> =
       (-KEEP..=KEEP).map(|d| self.wrap(d)).collect();
     self.frames.retain(|index, _| keep.contains(index));
@@ -245,7 +246,10 @@ impl Slideshow {
     let cmds = self.cmds.clone();
     // Decoding and scaling a full-size photo is far too slow for the
     // async loop, so it happens on a blocking thread and reports back.
+    // It says how long it took, because on a slow disk or a huge photo
+    // that is the difference between a photo and a black screen.
     tokio::task::spawn_blocking(move || {
+      let started = Instant::now();
       let cmd = match frame::render(
         &path,
         index as u32,
@@ -253,7 +257,15 @@ impl Slideshow {
         height,
         quality,
       ) {
-        Ok(frame) => Command::Prepared(index, frame),
+        Ok(frame) => {
+          println!(
+            "rendered {} in {}ms ({} KB)",
+            index + 1,
+            started.elapsed().as_millis(),
+            frame.len() / 1024
+          );
+          Command::Prepared(index, frame)
+        }
         Err(err) => {
           eprintln!("skipping {}: {err}", path.display());
           Command::Failed(index)

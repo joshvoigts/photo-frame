@@ -13,6 +13,24 @@
 </head>
 <body>
   <canvas id="photo"></canvas>
+  <pre id="error" hidden></pre>
+  <script>
+  // A photo frame that breaks should say so on the glass. Anything wrong
+  // in viewer.js — a syntax error the browser cannot parse above all —
+  // otherwise leaves a black screen that looks like a dead server. ES5,
+  // because this has to run on the oldest browser in the house.
+  (function () {
+    function report(text) {
+      var box = document.getElementById('error');
+      if (!box) return;
+      box.hidden = false;
+      box.textContent += text + '\n';
+    }
+    window.onerror = function (message, source, line) {
+      report('JS error: ' + message + (line ? ' at line ' + line : ''));
+    };
+  })();
+  </script>
   <script src="viewer.js"></script>
 </body>
 </html>

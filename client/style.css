@@ -22,3 +22,24 @@ body {
   height: 100%;
   background: #000;
 }
+
+/* The failure report from the page itself: on the glass, over the photo,
+   so a broken client is readable without a console. */
+#error {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 2;
+  margin: 0;
+  padding: 12px 16px;
+  max-height: 60%;
+  overflow: auto;
+  background: rgba(90, 0, 0, 0.9);
+  color: #ffdddd;
+  font: 13px/1.4 ui-monospace, Menlo, monospace;
+  white-space: pre-wrap;
+  word-wrap: break-word;
+  -webkit-user-select: text;
+  user-select: text;
+}

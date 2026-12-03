@@ -12,23 +12,34 @@ use tokio_tungstenite::tungstenite::{
 use tokio_tungstenite::WebSocketStream;
 
 /// Routes one accepted connection: serve static files or upgrade to
-/// WebSocket.
+/// WebSocket. Every connection says who asked for what, so a display that
+/// shows nothing can be told apart from a display that never reached us.
 pub async fn handle_connection(
   mut stream: TcpStream,
   cmds: UnboundedSender<Command>,
 ) {
+  let peer = match stream.peer_addr() {
+    Ok(addr) => addr.to_string(),
+    Err(_) => "unknown".to_string(),
+  };
   let head = match read_head(&mut stream).await {
     Ok(head) => head,
-    Err(_) => return,
+    Err(err) => {
+      println!("{peer} dropped: {err}");
+      return;
+    }
   };
   match request_path(&head) {
     Some(path) if eq_bytes(path, b"/ws") => {
+      println!("{peer} websocket open");
       let _ = handle_ws(stream, &head[..], cmds).await;
+      println!("{peer} websocket closed");
     }
     Some(path) => {
+      println!("{peer} {}", String::from_utf8_lossy(path));
       let _ = serve_static(&mut stream, path).await;
     }
-    None => {}
+    None => println!("{peer} unreadable request"),
   }
 }
 
