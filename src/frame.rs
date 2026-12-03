@@ -1,9 +1,12 @@
 use image::{
-  codecs::jpeg::JpegEncoder, imageops::FilterType, DynamicImage,
-  ImageDecoder, ImageReader, RgbImage,
+  codecs::jpeg::JpegEncoder, imageops::FilterType,
+  metadata::Orientation, DynamicImage, ImageDecoder, ImageFormat,
+  ImageReader, RgbImage,
 };
 use std::{
-  io::{self, Error},
+  borrow::Cow,
+  fs,
+  io::{self, Cursor, Error},
   path::Path,
 };
 use tokio_tungstenite::tungstenite::Bytes;
@@ -20,6 +23,10 @@ pub const HEADER: usize = 4;
 /// 150 KB for the same picture as a JPEG — and every display would have to
 /// pull the whole of it. The browser's own decoder then does the rest,
 /// which on a small, pre-scaled image is far cheaper than shipping it.
+///
+/// A file that is already the frame is sent as it stands, so a tree
+/// prepared ahead of time at the frame size costs a read per slide and
+/// nothing else.
 pub fn render(
   path: &Path,
   index: u32,
@@ -27,30 +34,75 @@ pub fn render(
   height: u32,
   quality: u8,
 ) -> io::Result<Bytes> {
-  let photo = load(path)?;
-  let mut frame = RgbImage::new(width, height);
-  blit(&fit(&photo, width, height), &mut frame);
-  let mut payload = Vec::with_capacity(HEADER);
+  let source = fs::read(path).map_err(Error::other)?;
+  let jpeg = encode(&source, width, height, quality)?;
+  let mut payload = Vec::with_capacity(HEADER + jpeg.len());
   payload.extend_from_slice(&index.to_le_bytes());
-  JpegEncoder::new_with_quality(&mut payload, quality)
-    .encode_image(&frame)
-    .map_err(Error::other)?;
+  payload.extend_from_slice(&jpeg);
   Ok(Bytes::from(payload))
 }
 
-fn load(path: &Path) -> io::Result<DynamicImage> {
-  let reader = ImageReader::open(path)
-    .map_err(Error::other)?
+/// What the file holds: the finished frame, or a photo still to render.
+enum Source {
+  /// A JPEG that is already the frame, so its bytes go out untouched.
+  Frame,
+  Photo(DynamicImage),
+}
+
+/// The JPEG that goes on the wire: the file's own bytes when it is already
+/// the frame, otherwise the photo scaled, letterboxed and encoded.
+fn encode<'a>(
+  source: &'a [u8],
+  width: u32,
+  height: u32,
+  quality: u8,
+) -> io::Result<Cow<'a, [u8]>> {
+  let photo = match inspect(source, width, height)? {
+    Source::Frame => return Ok(Cow::Borrowed(source)),
+    Source::Photo(photo) => photo,
+  };
+  let mut frame = RgbImage::new(width, height);
+  blit(&fit(&photo, width, height), &mut frame);
+  let mut jpeg = Vec::new();
+  JpegEncoder::new_with_quality(&mut jpeg, quality)
+    .encode_image(&frame)
+    .map_err(Error::other)?;
+  Ok(Cow::Owned(jpeg))
+}
+
+/// Reads the file's header, and the whole photo only when it has to be
+/// rendered.
+///
+/// A JPEG the size of the frame, with no rotation waiting in its EXIF, is
+/// the frame: `fit` would copy it as it stands and `blit` would centre it
+/// with no margins, so decoding and re-encoding it would only add a lossy
+/// pass. Sending the file's bytes instead is the same picture for less
+/// work. The size is checked against the frame rather than assumed, so a
+/// tree prepared at some other size still gets rendered, and nothing has
+/// to be invalidated when the frame size changes.
+fn inspect(
+  source: &[u8],
+  width: u32,
+  height: u32,
+) -> io::Result<Source> {
+  let reader = ImageReader::new(Cursor::new(source))
     .with_guessed_format()
     .map_err(Error::other)?;
+  let jpeg = reader.format() == Some(ImageFormat::Jpeg);
   let mut decoder = reader.into_decoder().map_err(Error::other)?;
   let orientation = decoder.orientation().map_err(Error::other)?;
+  if jpeg
+    && matches!(orientation, Orientation::NoTransforms)
+    && decoder.dimensions() == (width, height)
+  {
+    return Ok(Source::Frame);
+  }
   let mut photo =
     DynamicImage::from_decoder(decoder).map_err(Error::other)?;
   // Phone photos keep their rotation in EXIF; without this a portrait
   // shot arrives on its side.
   photo.apply_orientation(orientation);
-  Ok(photo)
+  Ok(Source::Photo(photo))
 }
 
 /// Scales `photo` to the largest size that fits, keeping its shape.
@@ -96,19 +148,40 @@ fn blit(scaled: &RgbImage, frame: &mut RgbImage) {
 mod tests {
   use super::*;
   use image::{Rgb, RgbImage};
-  use std::fs;
+  use std::path::PathBuf;
 
-  #[test]
-  fn encodes_a_letterboxed_frame() {
-    let dir = std::env::temp_dir()
-      .join(format!("photo-frame-render-{}", std::process::id()));
+  /// A fresh scratch directory, named after the test so parallel tests
+  /// cannot collide.
+  fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+      "photo-frame-render-{}-{name}",
+      std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("wide.png");
-    let mut photo = RgbImage::new(4, 2);
+    dir
+  }
+
+  /// A solid photo of the given size, saved under `name`.
+  fn photo(
+    dir: &Path,
+    name: &str,
+    width: u32,
+    height: u32,
+  ) -> PathBuf {
+    let mut photo = RgbImage::new(width, height);
     for pixel in photo.pixels_mut() {
       *pixel = Rgb([200, 10, 10]);
     }
+    let path = dir.join(name);
     photo.save(&path).unwrap();
+    path
+  }
+
+  #[test]
+  fn encodes_a_letterboxed_frame() {
+    let dir = scratch("letterbox");
+    let path = photo(&dir, "wide.png", 4, 2);
 
     let payload = render(&path, 3, 64, 64, 90).unwrap();
     assert_eq!(
@@ -141,6 +214,45 @@ mod tests {
       middle[0] > 150 && middle[1] < 60 && middle[2] < 60,
       "photo pixels survive: {middle:?}"
     );
+    fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[test]
+  fn a_photo_already_the_frame_is_not_re_encoded() {
+    let dir = scratch("asis");
+    let path = photo(&dir, "frame.jpg", 32, 32);
+    let source = fs::read(&path).unwrap();
+
+    let payload = render(&path, 7, 32, 32, 90).unwrap();
+    assert_eq!(
+      u32::from_le_bytes(payload[0..4].try_into().unwrap()),
+      7
+    );
+    assert_eq!(
+      &payload[HEADER..],
+      &source[..],
+      "the file's own bytes, decoded and encoded by nobody"
+    );
+
+    // The same photo at any other frame size still has work to do.
+    let scaled = render(&path, 7, 16, 16, 90).unwrap();
+    assert_ne!(&scaled[HEADER..], &source[..]);
+    let frame = image::load_from_memory(&scaled[HEADER..]).unwrap();
+    assert_eq!((frame.width(), frame.height()), (16, 16));
+    fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[test]
+  fn only_jpegs_pass_through() {
+    let dir = scratch("formats");
+    let path = photo(&dir, "frame.png", 32, 32);
+    let source = fs::read(&path).unwrap();
+
+    // A PNG at the frame size still has to become a JPEG: the client
+    // draws every frame as one.
+    let payload = render(&path, 0, 32, 32, 90).unwrap();
+    assert_ne!(&payload[HEADER..], &source[..]);
+    assert_eq!(&payload[HEADER..HEADER + 2], &[0xff, 0xd8]);
     fs::remove_dir_all(&dir).unwrap();
   }
 }

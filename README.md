@@ -25,6 +25,8 @@ The first positional argument is the listen address (default `127.0.0.1:8124`). 
 
 **Photos render on the server.** The server decodes the photo, applies EXIF orientation, scales it to fit the frame, centres it on black, and encodes the result as a JPEG. What goes over the wire is the photo's index and then that JPEG, which the browser hands to an `Image` and blits with `drawImage` — the page never touches pixels itself. Raw pixels would be four bytes each, 3 MB a slide at 1024x768; the same frame as a JPEG is roughly 100-200 KB for a typical photo, which is why a retina display can afford `PHOTO_WIDTH=2048 PHOTO_HEIGHT=1536` too.
 
+**A photo that is already the frame is sent as it stands.** If a file is a JPEG at exactly the frame size with no EXIF rotation left in it, there is nothing to do: scaling it would be a copy, the letterbox would be empty, and re-encoding it would only lose detail. The server reads the header, sees the size already matches, and sends the file's bytes untouched — no decode, no encode, one read per slide. So the tree can be prepared ahead of time with any tool at `PHOTO_WIDTH` x `PHOTO_HEIGHT`, black bars baked in, and the server then does no image work at all. Prepared at any other size it renders as usual: the check is against the current frame size, so there is no cache to go stale when `PHOTO_WIDTH` changes.
+
 **Why JPEG and not gzip.** The frame is photographic, so deflate finds almost nothing to remove — a few percent on raw pixels, and it would also need a decompressor the display may not have. JPEG drops the high-frequency detail the eye cannot see and gets 15-30x smaller, and the browser decodes it natively, off the main thread, on an image a twentieth of the size. The cost is a second lossy pass on an already-scaled frame, which at quality 85 is invisible at normal viewing distance.
 
 **The order is deterministic but random.** Each photo's position comes from an FNV-1a hash of its path, salted by `PHOTO_SEED`, instead of a shuffle. The same tree always produces the same order, so paging back and forth always lands on the photo that was showing, and a new photo only inserts itself where its hash lands — every other photo keeps its relative place. Changing the seed reshuffles everything.
@@ -53,4 +55,4 @@ The first positional argument is the listen address (default `127.0.0.1:8124`). 
 - The tree is scanned once at startup; restart to pick up new photos.
 - Dotfiles and dotfolders are ignored (thumbnails, resource forks, sync metadata).
 - Supported: jpg, jpeg, png, webp, gif.
-- Every slide is a fresh JPEG encode of the scaled frame, so `PHOTO_QUALITY` above 90 is only worth it if you can see artefacts at your viewing distance.
+- `PHOTO_QUALITY` only applies to photos the server has to encode. A JPEG already at the frame size is sent untouched, so prepare those at whatever quality you are happy to have on the wire.
