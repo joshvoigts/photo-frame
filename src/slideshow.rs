@@ -20,6 +20,11 @@ const KEEP: i64 = 1;
 /// Messages a client may be behind before we stop queueing frames for it.
 const BACKLOG: usize = 2;
 
+/// How often to log that the frame is alive. Rare enough to spare the
+/// SD card, frequent enough to tell a stuck frame from a quiet one in
+/// the journal over many days.
+const HEARTBEAT: Duration = Duration::from_secs(600);
+
 /// The slideshow is one shared clock: one index, two timers and a cache of
 /// rendered frames that every connected display draws from. Timing is
 /// derived from two instants — when the current photo went up, and when a
@@ -152,6 +157,24 @@ impl Slideshow {
   fn watching(&mut self) -> bool {
     self.clients.retain(|tx| !tx.is_closed());
     !self.clients.is_empty()
+  }
+
+  /// Logs that the frame is alive, how far through the library it is
+  /// and how many displays are attached, so days of journal show the
+  /// slideshow still turning without a line per slide.
+  fn heartbeat(&mut self) {
+    self.watching();
+    let total = self.library.len();
+    let photo = if total == 0 { 0 } else { self.index + 1 };
+    println!(
+      "heartbeat: photo {photo} of {total}, {} display(s){}",
+      self.clients.len(),
+      if self.resume_at.is_some() {
+        ", paused"
+      } else {
+        ""
+      }
+    );
   }
 
   fn join(&mut self, tx: UnboundedSender<Message>) {
@@ -311,10 +334,13 @@ pub async fn slideshow_loop(
   let mut show = Slideshow::new(cfg, library, cmds);
   let mut ticker = interval(TICK);
   ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+  let mut heartbeat = interval(HEARTBEAT);
+  heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
   loop {
     tokio::select! {
       Ok(cmd) = rx.recv() => show.handle(cmd),
       _ = ticker.tick() => show.tick(Instant::now()),
+      _ = heartbeat.tick() => show.heartbeat(),
     }
   }
 }
