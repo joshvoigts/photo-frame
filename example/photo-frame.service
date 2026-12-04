@@ -18,13 +18,10 @@ Type=simple
 # The page files are served out of client/ relative to the working
 # directory, so this has to be the checkout root.
 WorkingDirectory=%h/photo-frame
-# 0.0.0.0 so the display can reach it; 127.0.0.1 (the default) only
-# serves this machine.
-ExecStart=%h/photo-frame/target/release/photo-frame
+# The argument is host:port; 0.0.0.0 so the display can reach it.
+ExecStart=%h/photo-frame/target/release/photo-frame 0.0.0.0:8124
 # Any setting from the README can go here. PHOTO_ROOT defaults to
 # "photos" inside the working directory.
-#Environment=PHOTO_HOST=0.0.0.0
-#Environment=PHOTO_PORT=8124
 #Environment=PHOTO_ROOT=/mnt/photos
 #Environment=PHOTO_WIDTH=2048
 #Environment=PHOTO_HEIGHT=1536
