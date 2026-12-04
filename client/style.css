@@ -7,7 +7,9 @@ body {
   overflow: hidden;
   background: #000;
   /* The canvas owns every gesture: no scrolling, no pinch zoom, no
-     long-press menu, no rubber-band bounce. */
+     long-press menu, no rubber-band bounce. Safari only honours this
+     from iOS 13, so older iPads get the same effect from the
+     preventDefault in viewer.js. */
   touch-action: none;
   overscroll-behavior: none;
   -webkit-user-select: none;

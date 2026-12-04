@@ -250,6 +250,14 @@ function onTouchEnd(event) {
   page(dx < 0 ? 1 : -1);
 }
 
+// `touch-action: none` is iOS 13 and later, so on the iPad 2 Safari still
+// owns the gesture: a drag that it reads as a pan ends the touch with
+// touchcancel instead of touchend, and the swipe never arrives. Claiming
+// touchmove here is what makes the drag ours on iOS 9.
+function onTouchMove(event) {
+  event.preventDefault();
+}
+
 function onTouchCancel() {
   touch = null;
 }
@@ -275,8 +283,10 @@ document.addEventListener('visibilitychange', function () {
   if (document.visibilityState === 'visible') resize();
 });
 // No options object as the third argument: Safari 9 reads any object as
-// `useCapture`, and these handlers never call preventDefault anyway.
+// `useCapture`. The handlers that matter do call preventDefault, so on
+// iOS the drag is a page and not a scroll.
 canvas.addEventListener('touchstart', onTouchStart, false);
+canvas.addEventListener('touchmove', onTouchMove, false);
 canvas.addEventListener('touchend', onTouchEnd, false);
 canvas.addEventListener('touchcancel', onTouchCancel, false);
 
