@@ -22,8 +22,11 @@ var canvas = document.querySelector('#photo');
 var g = canvas.getContext('2d', { alpha: false });
 var DPR = window.devicePixelRatio || 1;
 
-// Frames kept in memory either side of the current photo, matching the
-// server's prefetch window so a swipe paints immediately.
+// Frames kept in memory around the current photo. One wider than the
+// server's own ±1 window: those extra slots are photos already paged
+// past, so a second swipe back still paints from memory instead of
+// waiting on a render. Forward it buys nothing, but trim() cannot tell
+// the two directions apart.
 var KEEP = 2;
 
 // Horizontal travel, in CSS pixels, that counts as a page.
