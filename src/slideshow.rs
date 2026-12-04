@@ -116,7 +116,7 @@ impl Slideshow {
     }
     self.index = self.wrap(delta);
     self.changed_at = now;
-    println!("showing {} of {}", self.index + 1, self.library.len());
+    debug!("showing {} of {}", self.index + 1, self.library.len());
     let keep: Vec<usize> =
       (-KEEP..=KEEP).map(|d| self.wrap(d)).collect();
     self.frames.retain(|index, _| keep.contains(index));
@@ -258,7 +258,7 @@ impl Slideshow {
         quality,
       ) {
         Ok(frame) => {
-          println!(
+          debug!(
             "rendered {} in {}ms ({} KB)",
             index + 1,
             started.elapsed().as_millis(),

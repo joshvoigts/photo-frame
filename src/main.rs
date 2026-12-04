@@ -1,3 +1,5 @@
+#[macro_use]
+mod log;
 mod config;
 mod frame;
 mod library;
