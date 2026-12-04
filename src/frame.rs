@@ -3,6 +3,7 @@ use image::{
   metadata::Orientation, DynamicImage, ImageDecoder, ImageFormat,
   ImageReader, RgbImage,
 };
+use jpeg_decoder::{Decoder, PixelFormat};
 use std::{
   borrow::Cow,
   fs,
@@ -97,12 +98,61 @@ fn inspect(
   {
     return Ok(Source::Frame);
   }
-  let mut photo =
-    DynamicImage::from_decoder(decoder).map_err(Error::other)?;
+  // A JPEG is decoded straight to the size of the frame: the
+  // full-size pixels are never needed, and on a small board the
+  // reduced decode is several times cheaper than shrinking them
+  // afterwards.
+  let mut photo = if jpeg {
+    match decode_jpeg(source, width, height)? {
+      Some(photo) => photo,
+      // Formats the fast path leaves alone (16-bit grey, CMYK)
+      // still decode, just the slow way.
+      None => {
+        DynamicImage::from_decoder(decoder).map_err(Error::other)?
+      }
+    }
+  } else {
+    DynamicImage::from_decoder(decoder).map_err(Error::other)?
+  };
   // Phone photos keep their rotation in EXIF; without this a portrait
   // shot arrives on its side.
   photo.apply_orientation(orientation);
   Ok(Source::Photo(photo))
+}
+
+/// Decodes a JPEG at the smallest scale that still covers the frame,
+/// so the full-resolution pixels are never built. Returns `None` for
+/// pixel formats this path does not handle.
+fn decode_jpeg(
+  source: &[u8],
+  width: u32,
+  height: u32,
+) -> io::Result<Option<DynamicImage>> {
+  let mut decoder = Decoder::new(Cursor::new(source));
+  // `scale` picks 1/8, 1/4, 1/2 or 1 and reports the size it settled
+  // on.
+  decoder
+    .scale(width as u16, height as u16)
+    .map_err(Error::other)?;
+  let pixels = decoder.decode().map_err(Error::other)?;
+  let info = decoder
+    .info()
+    .ok_or_else(|| Error::other("jpeg has no headers"))?;
+  let (w, h) = (u32::from(info.width), u32::from(info.height));
+  let photo = match info.pixel_format {
+    PixelFormat::RGB24 => {
+      RgbImage::from_raw(w, h, pixels).map(DynamicImage::ImageRgb8)
+    }
+    PixelFormat::L8 => {
+      let rgb: Vec<u8> =
+        pixels.iter().flat_map(|&grey| [grey; 3]).collect();
+      RgbImage::from_raw(w, h, rgb).map(DynamicImage::ImageRgb8)
+    }
+    _ => return Ok(None),
+  };
+  photo
+    .map(Some)
+    .ok_or_else(|| Error::other("jpeg size mismatch"))
 }
 
 /// Scales `photo` to the largest size that fits, keeping its shape.
@@ -239,6 +289,31 @@ mod tests {
     assert_ne!(&scaled[HEADER..], &source[..]);
     let frame = image::load_from_memory(&scaled[HEADER..]).unwrap();
     assert_eq!((frame.width(), frame.height()), (16, 16));
+    fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[test]
+  fn scales_a_large_jpeg_to_the_frame() {
+    let dir = scratch("downscale");
+    let path = photo(&dir, "big.jpg", 400, 200);
+
+    let payload = render(&path, 5, 64, 64, 90).unwrap();
+    assert_eq!(
+      u32::from_le_bytes(payload[0..4].try_into().unwrap()),
+      5
+    );
+
+    // A 400x200 photo fills the 64px width and is letterboxed above
+    // and below, so the reduced decode still lands it in the frame.
+    let frame = image::load_from_memory(&payload[HEADER..])
+      .unwrap()
+      .to_rgb8();
+    assert_eq!(frame.dimensions(), (64, 64));
+    let middle = frame.get_pixel(32, 32).0;
+    assert!(
+      middle[0] > 150 && middle[1] < 60 && middle[2] < 60,
+      "photo pixels survive: {middle:?}"
+    );
     fs::remove_dir_all(&dir).unwrap();
   }
 
