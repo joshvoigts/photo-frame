@@ -12,6 +12,8 @@ Then open `http://<host>:8124/` on the display and put the browser fullscreen â€
 
 | variable | default | meaning |
 | --- | --- | --- |
+| `PHOTO_HOST` | `127.0.0.1` | host to listen on; `0.0.0.0` to serve other devices on the network |
+| `PHOTO_PORT` | `8124` | port to listen on |
 | `PHOTO_ROOT` | `photos` | root of the photo tree; subfolders are walked recursively |
 | `PHOTO_WIDTH` / `PHOTO_HEIGHT` | `1024` / `768` | size every photo is rendered at |
 | `PHOTO_QUALITY` | `85` | JPEG quality of the frame, 1-100 |
@@ -19,7 +21,7 @@ Then open `http://<host>:8124/` on the display and put the browser fullscreen â€
 | `PHOTO_PAUSE` | `120` | seconds the slideshow holds after a manual swipe |
 | `PHOTO_SEED` | `0` | salt for the display order |
 
-The first positional argument is the listen address (default `127.0.0.1:8124`). Bind `0.0.0.0:8124` to serve other devices on the network.
+The server listens on `PHOTO_HOST`:`PHOTO_PORT`, which defaults to `127.0.0.1:8124`. Set `PHOTO_HOST=0.0.0.0` to serve other devices on the network â€” a wall display is usually not the machine running the server, so that is the setting most installs want.
 
 ## Fullscreen on the display
 

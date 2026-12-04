@@ -26,8 +26,9 @@ async fn main() -> io::Result<()> {
     "  {}x{} frames, {:?} per slide, {:?} pause after a swipe",
     cfg.width, cfg.height, cfg.interval, cfg.pause
   );
-  let listener = TcpListener::bind(&cfg.addr).await?;
-  println!("photo frame on http://{}", cfg.addr);
+  let listener =
+    TcpListener::bind((cfg.host.as_str(), cfg.port)).await?;
+  println!("photo frame on http://{}", listener.local_addr()?);
   let (cmd_tx, cmd_rx) = unbounded();
   tokio::spawn(slideshow_loop(cmd_rx, cmd_tx.clone(), cfg, library));
   while let Ok((stream, _)) = listener.accept().await {
