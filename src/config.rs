@@ -17,8 +17,10 @@ pub struct Config {
   pub interval: Duration,
   /// How long a manual swipe keeps the slideshow paused.
   pub pause: Duration,
-  /// Salt for the display order: same seed and tree, same order.
-  pub seed: u64,
+  /// Salt for the display order: same seed and tree, same order. Unset
+  /// means a fresh seed each run, so a restart starts somewhere new;
+  /// setting it pins the order.
+  pub seed: Option<u64>,
 }
 
 impl Config {
@@ -56,7 +58,7 @@ impl Config {
         number("PHOTO_INTERVAL", 10).max(1),
       ),
       pause: Duration::from_secs(number("PHOTO_PAUSE", 120)),
-      seed: number("PHOTO_SEED", 0),
+      seed: get("PHOTO_SEED").and_then(|value| value.parse().ok()),
     }
   }
 }
@@ -82,7 +84,8 @@ mod tests {
     assert_eq!(cfg.quality, 85);
     assert_eq!(cfg.interval, Duration::from_secs(10));
     assert_eq!(cfg.pause, Duration::from_secs(120));
-    assert_eq!(cfg.seed, 0);
+    // Unset, so each run picks its own order.
+    assert_eq!(cfg.seed, None);
   }
 
   #[test]
@@ -100,7 +103,7 @@ mod tests {
     assert_eq!(cfg.quality, 70);
     assert_eq!(cfg.interval, Duration::from_secs(3));
     assert_eq!(cfg.pause, Duration::from_secs(30));
-    assert_eq!(cfg.seed, 42);
+    assert_eq!(cfg.seed, Some(42));
   }
 
   #[test]

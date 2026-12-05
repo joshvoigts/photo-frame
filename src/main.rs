@@ -8,7 +8,7 @@ mod slideshow;
 mod ws;
 
 use crate::config::Config;
-use crate::library::Library;
+use crate::library::{random_seed, Library};
 use crate::slideshow::slideshow_loop;
 use crate::ws::handle_connection;
 use futures_channel::mpsc::unbounded;
@@ -20,10 +20,18 @@ use tokio::net::TcpListener;
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> io::Result<()> {
   let cfg = Config::from_env();
+  // Without PHOTO_SEED each run draws its own order, so the slideshow
+  // starts on a different photo every time; the seed is printed below so
+  // a good one can be pinned.
+  let seed = cfg.seed.unwrap_or_else(random_seed);
   // Scan before binding, so a bad photo root fails loudly at startup
   // instead of leaving a server up with nothing to show.
-  let library = Library::scan(&cfg.root, cfg.seed)?;
-  println!("{} photos from {}", library.len(), cfg.root.display());
+  let library = Library::scan(&cfg.root, seed)?;
+  println!(
+    "{} photos from {} (order seed {seed})",
+    library.len(),
+    cfg.root.display()
+  );
   println!(
     "  {}x{} frames, {:?} per slide, {:?} pause after a swipe",
     cfg.width, cfg.height, cfg.interval, cfg.pause

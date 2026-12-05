@@ -1,5 +1,7 @@
 use std::{
+  collections::hash_map::RandomState,
   fs,
+  hash::{BuildHasher, Hasher},
   io::{self, Error, ErrorKind},
   path::{Path, PathBuf},
 };
@@ -13,12 +15,13 @@ const MAX_DEPTH: usize = 8;
 
 /// The photo tree in display order.
 ///
-/// The order is deterministic but random-looking: each photo sits wherever
-/// a hash of its path lands, rather than where a shuffle or a timestamp
-/// put it. The same tree always yields the same order — wherever it is
-/// mounted — so paging back and forth always finds the photo that was
-/// showing, and adding a photo only inserts it: every other photo keeps
-/// its relative place.
+/// The order is deterministic but random-looking: each photo sits
+/// wherever a hash of its path lands, rather than where a shuffle or a
+/// timestamp put it. The same seed and the same tree always yield the
+/// same order — wherever it is mounted — so paging back and forth always
+/// finds the photo that was showing, and adding a photo only inserts it:
+/// every other photo keeps its relative place. A seed drawn at startup
+/// gives each run a different order; `PHOTO_SEED` pins it.
 pub struct Library {
   photos: Vec<PathBuf>,
 }
@@ -100,6 +103,16 @@ fn is_photo(path: &Path) -> bool {
   };
   let ext = ext.to_ascii_lowercase();
   EXTENSIONS.contains(&ext.as_str())
+}
+
+/// A seed for the display order when none was configured.
+///
+/// `RandomState` is seeded from the OS, so this differs every run: the
+/// slideshow starts on a different photo each time the server comes up,
+/// while the order inside that run stays fixed. Print it and set
+/// `PHOTO_SEED` to it to get that order back.
+pub fn random_seed() -> u64 {
+  RandomState::new().build_hasher().finish()
 }
 
 /// FNV-1a over the seed then the whole path. Cheap, identical on every
@@ -187,6 +200,12 @@ mod tests {
       .collect();
     assert_eq!(kept, before, "existing photos keep their order");
     fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[test]
+  fn a_drawn_seed_is_fresh_each_call() {
+    // Two runs of the server must not land on the same order.
+    assert_ne!(random_seed(), random_seed());
   }
 
   #[test]
