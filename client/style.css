@@ -25,6 +25,24 @@ body {
   background: #000;
 }
 
+/* The debug plate, toggled with D. HTML rather than canvas so its text
+   can be selected and copied off the wall. */
+#debug {
+  position: fixed;
+  left: 8px;
+  bottom: 8px;
+  z-index: 1;
+  max-width: 90%;
+  padding: 8px 10px;
+  background: rgba(0, 0, 0, 0.6);
+  color: #eeeeee;
+  font: 13px/1.4 ui-monospace, Menlo, monospace;
+  white-space: pre-wrap;
+  word-wrap: break-word;
+  -webkit-user-select: text;
+  user-select: text;
+}
+
 /* The failure report from the page itself: on the glass, over the photo,
    so a broken client is readable without a console. */
 #error {

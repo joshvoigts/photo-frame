@@ -23,6 +23,7 @@ const MAX_DEPTH: usize = 8;
 /// every other photo keeps its relative place. A seed drawn at startup
 /// gives each run a different order; `PHOTO_SEED` pins it.
 pub struct Library {
+  root: PathBuf,
   photos: Vec<PathBuf>,
 }
 
@@ -50,6 +51,7 @@ impl Library {
     // Hash first, path only to settle a hash collision.
     keyed.sort();
     Ok(Library {
+      root: root.to_path_buf(),
       photos: keyed.into_iter().map(|(_, path)| path).collect(),
     })
   }
@@ -65,6 +67,18 @@ impl Library {
   /// Path of the photo at `index`, which the caller keeps in range.
   pub fn path(&self, index: usize) -> &Path {
     &self.photos[index]
+  }
+
+  /// Path of the photo at `index` relative to the root, for showing on
+  /// screen. The same spelling wherever the tree is mounted, and lossy
+  /// because a photo with an odd name should still display.
+  pub fn name(&self, index: usize) -> String {
+    let path = &self.photos[index];
+    path
+      .strip_prefix(&self.root)
+      .unwrap_or(path)
+      .to_string_lossy()
+      .into_owned()
   }
 }
 
@@ -182,6 +196,15 @@ mod tests {
     let first = names(&Library::scan(&dir, 7).unwrap());
     let second = names(&Library::scan(&dir, 7).unwrap());
     assert_eq!(first, second);
+    fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[test]
+  fn names_are_relative_to_the_root() {
+    let dir = scratch("names");
+    touch(&dir, "trip/beach.jpg");
+    let library = Library::scan(&dir, 0).unwrap();
+    assert_eq!(library.name(0), "trip/beach.jpg");
     fs::remove_dir_all(&dir).unwrap();
   }
 

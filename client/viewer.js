@@ -54,8 +54,11 @@ var view = {
   total: 0,
   interval_ms: 0,
   paused: false,
+  name: '',
 };
 var loaded = false; // true once the server has said what it has
+var debug = false; // true while the overlay is up
+var debugBox = document.querySelector('#debug');
 var cache = new Map(); // photo index -> decoded frame
 var BLANK = -1; // the value of shown while the screen is blank on purpose
 var shown = BLANK; // index painted right now
@@ -93,6 +96,7 @@ function paint() {
   g.fillRect(0, 0, W, H);
   drawPhoto();
   drawOverlays();
+  renderDebug();
 }
 
 // True while the server has stopped talking. One case is quiet on purpose:
@@ -146,8 +150,28 @@ function drawPhoto() {
 
 // Everything that is not the photo goes here, drawn over it: captions, a
 // clock, a border, a fade. It runs on every repaint, so keep it cheap;
-// anything animated can call paint() from its own loop.
+// anything animated can call paint() from its own loop. Text that wants
+// to be selectable belongs in the HTML overlay instead, not the canvas.
 function drawOverlays() {}
+
+// The debug plate: the photo's file name and where the slideshow thinks
+// it is. It is a real element rather than canvas text so the name can be
+// dragged out with a mouse. Only the words that changed are rewritten,
+// since replacing the text would drop whatever is selected.
+function renderDebug() {
+  debugBox.hidden = !debug;
+  if (!debug) return;
+  var lines = [
+    view.name || '(no photo)',
+    (view.index + 1) + ' of ' + view.total +
+      (view.paused
+        ? ' \u2022 paused'
+        : ' \u2022 ' + Math.round(view.interval_ms / 1000) + 's'),
+  ];
+  if (blackout()) lines.push('no answer from the server');
+  var text = lines.join('\n');
+  if (debugBox.textContent !== text) debugBox.textContent = text;
+}
 
 function hint(text) {
   g.fillStyle = '#555555';
@@ -219,6 +243,7 @@ function onState(state) {
   } else {
     scheduleSync();
   }
+  renderDebug();
 }
 
 // The server normally pushes the current frame unprompted. If it never
@@ -319,6 +344,12 @@ function onTouchCancel() {
 function onKeyDown(event) {
   if (event.key === 'ArrowRight') page(1);
   else if (event.key === 'ArrowLeft') page(-1);
+  else if (event.key === 'd' || event.key === 'D') {
+    // Turns the overlay on and off. A wall display usually has no keyboard,
+    // but when one is plugged in this is how you see what is on the glass.
+    debug = !debug;
+    renderDebug();
+  }
 }
 
 // ---------------------------------------------------------------

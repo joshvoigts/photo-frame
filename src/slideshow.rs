@@ -86,6 +86,11 @@ impl Slideshow {
       total: self.library.len() as u32,
       interval_ms: self.cfg.interval.as_millis() as u64,
       paused: self.resume_at.is_some(),
+      name: if self.library.is_empty() {
+        String::new()
+      } else {
+        self.library.name(self.index)
+      },
     }
   }
 
@@ -529,6 +534,7 @@ mod tests {
     }
     let library = Library::scan(&dir, 0).unwrap();
     assert_eq!(library.len(), 2);
+    let first_name = library.name(0);
     let cfg = Config::parse(Some("0.0.0.0:0".to_string()), |_| None);
     let (cmds, rx) = unbounded();
     let (tx, mut display) = unbounded::<Message>();
@@ -539,6 +545,10 @@ mod tests {
     let text = welcome.to_text().unwrap();
     assert!(text.contains("\"type\":\"welcome\""), "{text}");
     assert!(text.contains("\"total\":2"), "{text}");
+    assert!(
+      text.contains(&format!("\"name\":\"{first_name}\"")),
+      "the client is told which photo it is looking at: {text}"
+    );
 
     // The first frame lands once the render thread finishes it.
     let frame = next_frame(&mut display).await;

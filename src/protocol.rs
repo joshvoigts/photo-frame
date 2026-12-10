@@ -5,7 +5,7 @@ use tokio_tungstenite::tungstenite::{protocol::Message, Bytes};
 /// Everything a client needs to draw the right photo. It rides on both
 /// the welcome and every later update, so a client never has to infer
 /// where the slideshow is.
-#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct SlideState {
   /// Position in the deterministic photo order.
   pub index: u32,
@@ -15,6 +15,9 @@ pub struct SlideState {
   pub interval_ms: u64,
   /// True while a manual swipe holds the slideshow.
   pub paused: bool,
+  /// Path of the current photo relative to the photo root, for the
+  /// on-screen debug overlay. Empty when the library holds nothing.
+  pub name: String,
 }
 
 #[derive(Serialize)]
@@ -100,12 +103,14 @@ mod tests {
       total: 40,
       interval_ms: 10_000,
       paused: true,
+      name: "trip/beach.jpg".to_string(),
     });
     let text = msg.to_text().unwrap().to_string();
     assert!(text.contains("\"type\":\"state\""));
     assert!(text.contains("\"index\":4"));
     assert!(text.contains("\"total\":40"));
     assert!(text.contains("\"paused\":true"));
+    assert!(text.contains("\"name\":\"trip/beach.jpg\""));
   }
 
   #[test]
@@ -115,6 +120,7 @@ mod tests {
       total: 1,
       interval_ms: 1,
       paused: false,
+      name: "a.jpg".to_string(),
     });
     let text = msg.to_text().unwrap().to_string();
     assert!(text.contains("\"type\":\"welcome\""));
