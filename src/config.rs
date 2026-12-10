@@ -1,10 +1,12 @@
 use std::{env, path::PathBuf, time::Duration};
 
-/// Settings read once at startup. Everything but the address comes from
-/// the environment, so the same binary runs against any drive.
+/// Settings read once at startup. All of it comes from the environment,
+/// bar the address's optional command-line override, so the same binary
+/// runs against any drive.
 #[derive(Debug, Clone)]
 pub struct Config {
-  /// `host:port` to listen on; the first positional argument.
+  /// `host:port` to listen on: the first positional argument, or
+  /// `PHOTO_ADDR`.
   pub addr: String,
   /// Root of the photo tree. Subfolders are walked recursively.
   pub root: PathBuf,
@@ -25,20 +27,22 @@ pub struct Config {
 
 impl Config {
   pub fn from_env() -> Config {
-    Config::parse(
-      env::args()
-        .nth(1)
-        .unwrap_or_else(|| "127.0.0.1:8124".to_string()),
-      |name| env::var(name).ok(),
-    )
+    Config::parse(env::args().nth(1), |name| env::var(name).ok())
   }
 
-  /// Builds a config from a name lookup. Kept apart from the environment
-  /// so the defaults are testable without touching global state.
+  /// Builds a config from an optional address argument and a name lookup.
+  /// Kept apart from the environment so the defaults are testable without
+  /// touching global state.
   pub fn parse(
-    addr: String,
+    arg_addr: Option<String>,
     get: impl Fn(&str) -> Option<String>,
   ) -> Config {
+    // A deployed binary is started with no arguments at all — a systemd
+    // unit names the executable, not its command line — so the address
+    // has to be reachable from the environment like everything else.
+    let addr = arg_addr
+      .or_else(|| get("PHOTO_ADDR"))
+      .unwrap_or_else(|| "127.0.0.1:8124".to_string());
     let number = |name: &str, default: u64| {
       get(name)
         .and_then(|value| value.parse().ok())
@@ -68,7 +72,15 @@ mod tests {
   use super::*;
 
   fn parse(pairs: &[(&str, &str)]) -> Config {
-    Config::parse("0.0.0.0:1".to_string(), |name| {
+    parse_addr(None, pairs)
+  }
+
+  /// `argv_addr` is what was passed as the first command-line argument.
+  fn parse_addr(
+    argv_addr: Option<&str>,
+    pairs: &[(&str, &str)],
+  ) -> Config {
+    Config::parse(argv_addr.map(str::to_string), |name| {
       pairs
         .iter()
         .find(|(key, _)| *key == name)
@@ -79,6 +91,9 @@ mod tests {
   #[test]
   fn defaults_fit_a_fullscreen_ipad() {
     let cfg = parse(&[]);
+    // Loopback until told otherwise: an unconfigured server should not
+    // publish the library to the network on its own.
+    assert_eq!(cfg.addr, "127.0.0.1:8124");
     assert_eq!(cfg.root, PathBuf::from("photos"));
     assert_eq!((cfg.width, cfg.height), (1024, 768));
     assert_eq!(cfg.quality, 85);
@@ -119,5 +134,22 @@ mod tests {
   fn quality_stays_encodable() {
     assert_eq!(parse(&[("PHOTO_QUALITY", "0")]).quality, 1);
     assert_eq!(parse(&[("PHOTO_QUALITY", "500")]).quality, 100);
+  }
+
+  /// A systemd unit names the executable and carries no command line, so
+  /// a deployed server has to be able to hear its address from here.
+  #[test]
+  fn address_can_come_from_the_environment() {
+    let cfg = parse(&[("PHOTO_ADDR", "0.0.0.0:8124")]);
+    assert_eq!(cfg.addr, "0.0.0.0:8124");
+  }
+
+  #[test]
+  fn address_argument_beats_the_environment() {
+    let cfg = parse_addr(
+      Some("127.0.0.1:9000"),
+      &[("PHOTO_ADDR", "0.0.0.0")],
+    );
+    assert_eq!(cfg.addr, "127.0.0.1:9000");
   }
 }

@@ -365,7 +365,7 @@ mod tests {
     }
     let library = Library::scan(&dir, 0).unwrap();
     fs::remove_dir_all(&dir).unwrap();
-    let cfg = Config::parse("0.0.0.0:0".to_string(), |_| None);
+    let cfg = Config::parse(Some("0.0.0.0:0".to_string()), |_| None);
     Slideshow::new(cfg, library, unbounded().0)
   }
 
@@ -529,7 +529,7 @@ mod tests {
     }
     let library = Library::scan(&dir, 0).unwrap();
     assert_eq!(library.len(), 2);
-    let cfg = Config::parse("0.0.0.0:0".to_string(), |_| None);
+    let cfg = Config::parse(Some("0.0.0.0:0".to_string()), |_| None);
     let (cmds, rx) = unbounded();
     let (tx, mut display) = unbounded::<Message>();
     tokio::spawn(slideshow_loop(rx, cmds.clone(), cfg, library));

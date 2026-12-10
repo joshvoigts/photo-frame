@@ -12,6 +12,7 @@ Then open `http://<host>:8124/` on the display and put the browser fullscreen â€
 
 | variable | default | meaning |
 | --- | --- | --- |
+| `PHOTO_ADDR` | `127.0.0.1:8124` | `host:port` to listen on; see below |
 | `PHOTO_ROOT` | `photos` | root of the photo tree; subfolders are walked recursively |
 | `PHOTO_WIDTH` / `PHOTO_HEIGHT` | `1024` / `768` | size every photo is rendered at |
 | `PHOTO_QUALITY` | `85` | JPEG quality of the frame, 1-100 |
@@ -19,7 +20,9 @@ Then open `http://<host>:8124/` on the display and put the browser fullscreen â€
 | `PHOTO_PAUSE` | `120` | seconds the slideshow holds after a manual swipe |
 | `PHOTO_SEED` | drawn each run | salt for the display order; set it to pin the order |
 
-The first positional argument is the listen address (default `127.0.0.1:8124`). Bind `0.0.0.0:8124` to serve other devices on the network.
+Bind `0.0.0.0:8124` to serve other devices on the network â€” on loopback only the machine itself can open the page. The address can be given two ways: as the first positional argument, or as `PHOTO_ADDR`. The argument wins when both are present.
+
+`PHOTO_ADDR` exists because a service manager usually cannot pass arguments. A systemd unit names an executable and carries no command line, so a deployed server that only read `argv` would sit on loopback and look healthy while nothing could reach it.
 
 ## Fullscreen on the display
 
@@ -48,6 +51,14 @@ loginctl enable-linger "$USER"
 ```
 
 The unit sets `WorkingDirectory` to the checkout root, because the page files are read from `client/` relative to the working directory â€” run the binary from somewhere else and it serves 404s. `PHOTO_ROOT` defaults to `photos` inside that directory; set it in the unit to point at the real drive. `loginctl enable-linger` is what keeps a user service running with nobody logged in, which is the normal state for a wall display. Logs go to the journal: `journalctl --user -u photo-frame -f`.
+
+### Deploying with rcargo
+
+`rcargo.toml` in the repo root deploys the same service from your own machine: `rcargo deploy` syncs the checkout to the display's host, builds it there, installs the binary to `~/.cargo/bin`, writes and starts the unit, and enables linger. `[release.env]` in that file becomes the unit's `Environment=` lines, which is where `PHOTO_ADDR` and `PHOTO_ROOT` belong. Set `host` in both profiles to whatever you type after `ssh`.
+
+Two differences from the example unit are worth knowing. `ExecStart` points at `~/.cargo/bin/photo-frame` rather than `target/release/`, and it carries no arguments, which is why `PHOTO_ADDR` has to say `0.0.0.0:8124` â€” without it the deployed server binds loopback. The generated unit also overwrites `~/.config/systemd/user/photo-frame.service`, so pick one of the two routes rather than alternating.
+
+Stick to a port at or above 1024. A user service runs as your ordinary account, and Linux refuses an unprivileged bind below 1024, so `0.0.0.0:81` fails at startup with `Permission denied`.
 
 ## How it works
 
