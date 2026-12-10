@@ -67,6 +67,10 @@ The unit sets `WorkingDirectory` to the checkout root, because the page files ar
 
 **Failures are skipped.** A photo that will not decode is logged and skipped rather than retried on every tick; if the current one is broken the slideshow moves past it.
 
+**A slideshow that stops goes blank.** The display tells a live server from a dead one by the fact that it keeps talking: a state message arrives at least once every interval. If a whole interval plus ten minutes (`BLACKOUT` in `client/viewer.js`) pass without one — server gone, wifi down, slideshow task wedged — the screen goes blank instead of holding the last photo, because a photo that never changes looks exactly like a slideshow that is still running. Recovery is automatic: the reconnect loop never stops trying, and the first message back lifts the blank. The hold after a swipe is exempt, since that is the one time the server goes quiet on purpose and blanking it would hide the photo somebody asked to look at — which also means a server that dies mid-hold is not noticed until the hold would have ended.
+
+**The empty screen says why.** A grey word on black is the only diagnostic a wall display has, so each reason for having nothing to draw gets its own: `Connecting…` when no socket will open (check the network, and that the server is running), `No photos` when the library scanned empty (check `PHOTO_ROOT`), and `No answer…` when the socket stayed open but nothing came through it — that one is the slideshow itself being stuck.
+
 ## Layout
 
 - `src/main.rs` — config, scan, bind, accept loop

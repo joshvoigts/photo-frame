@@ -35,13 +35,31 @@ var SWIPE = 40;
 // How long to wait for the current frame before asking for it again.
 var SYNC_AFTER = 2000;
 
+// Grace added to one slide's own time before the screen goes blank. The
+// server says something at least once every interval — a state message on
+// every advance, and another when a pause ends — so a whole interval with
+// no word means the slideshow stopped rather than the photo being a long
+// one. Ten minutes of that, and the wall goes blank.
+var BLACKOUT = 10 * 60 * 1000;
+
+// How often the watchdog reads the clock. It only paints when the answer
+// flips, so this can be frequent without waking the canvas.
+var WATCH = 5 * 1000;
+
 // Frame header: the photo's index, little endian.
 var HEADER = 4;
 
-var view = { index: 0, total: 0, paused: false };
+var view = {
+  index: 0,
+  total: 0,
+  interval_ms: 0,
+  paused: false,
+};
 var loaded = false; // true once the server has said what it has
 var cache = new Map(); // photo index -> decoded frame
-var shown = -1; // index painted right now
+var BLANK = -1; // the value of shown while the screen is blank on purpose
+var shown = BLANK; // index painted right now
+var heard = 0; // last word from the server, 0 until there has been one
 var socket = null;
 var syncTimer = 0;
 
@@ -77,12 +95,43 @@ function paint() {
   drawOverlays();
 }
 
+// True while the server has stopped talking. One case is quiet on purpose:
+// a swipe holds the slideshow, and while it holds nothing is sent, so
+// blanking the screen then would blank the photo somebody asked to look at.
+// The device's clock can jump forward on a sync and trip this early; the
+// next message from the server lifts it again.
+function blackout() {
+  return (
+    heard !== 0 &&
+    !view.paused &&
+    Date.now() - heard >= view.interval_ms + BLACKOUT
+  );
+}
+
+// Messages are what normally repaint the screen, so the moment the
+// slideshow stops there is no event left to notice it stopping. This is the
+// one that reads the clock, and keeps the rule "the screen is blank exactly
+// while blackout() holds" true between messages.
+function watch() {
+  var quiet = blackout();
+  if (quiet === (shown === BLANK)) return;
+  shown = quiet ? BLANK : view.index;
+  paint();
+}
+
 function drawPhoto() {
-  var frame = cache.get(shown);
+  // Once the server has gone quiet there is nothing to draw, however
+  // recently it was talking: a photo that never changes only pretends the
+  // slideshow is still running.
+  var frame = blackout() ? null : cache.get(shown);
   if (!frame) {
-    // Black and silent says nothing about why; a word says plenty.
+    // Black and silent says nothing about why; a word says plenty. Which
+    // word also splits the failure in two: a socket that will not open is
+    // a network or a dead server, a socket that stays open and says
+    // nothing is the slideshow itself.
     if (!loaded) hint('Connecting\u2026');
     else if (view.total === 0) hint('No photos');
+    else if (blackout()) hint('No answer\u2026');
     return;
   }
   // One uniform scale, centred: the frame keeps the shape the server
@@ -201,6 +250,8 @@ function connect() {
   socket = new WebSocket(scheme + location.host + '/ws');
   socket.binaryType = 'arraybuffer';
   socket.onmessage = function (event) {
+    // Any word from the server is proof the slideshow is still turning.
+    heard = Date.now();
     if (typeof event.data === 'string') onMessage(event.data);
     else onFrame(event.data);
   };
@@ -295,3 +346,6 @@ canvas.addEventListener('touchcancel', onTouchCancel, false);
 
 resize();
 connect();
+// Nothing else is on a timer here: the slideshow's own messages drive the
+// screen, and this only checks that they keep coming.
+setInterval(watch, WATCH);
