@@ -40,18 +40,28 @@ pub enum ClientMsg {
   /// Re-send the current photo, after a reconnect or a dropped frame.
   #[serde(rename = "sync")]
   Sync,
+  /// Move the current photo out of the slideshow and into the hidden
+  /// folder. The server decides which file that is; the client only knows
+  /// the position it is looking at.
+  #[serde(rename = "hide")]
+  Hide,
 }
 
 /// Work flowing from connection tasks into the slideshow task.
 pub enum Command {
   Join(UnboundedSender<Message>),
   Step(i32),
+  /// Move the photo on screen into the hidden folder.
+  Hide,
   /// A client lost its frame; reply on this channel only.
   Sync(UnboundedSender<Message>),
-  /// A rendered frame came back from a blocking render task.
-  Prepared(usize, Bytes),
+  /// A rendered frame came back from a blocking render task. The epoch is
+  /// the library generation it started in, so a frame rendered before a
+  /// photo was hidden is dropped rather than cached at a position that
+  /// now names a different photo.
+  Prepared(u64, usize, Bytes),
   /// A photo could not be decoded and should be skipped.
-  Failed(usize),
+  Failed(u64, usize),
 }
 
 pub fn encode(msg: &ServerMsg) -> Message {
@@ -87,6 +97,14 @@ mod tests {
     assert_eq!(
       parse_client_msg("{\"type\":\"sync\"}"),
       Some(ClientMsg::Sync)
+    );
+  }
+
+  #[test]
+  fn parses_a_hide() {
+    assert_eq!(
+      parse_client_msg("{\"type\":\"hide\"}"),
+      Some(ClientMsg::Hide)
     );
   }
 

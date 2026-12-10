@@ -25,6 +25,37 @@ body {
   background: #000;
 }
 
+/* The hide button: a faint mark in the corner until a pointer comes near
+   it, so the wall shows a photo and not a toolbar. It stays tappable at
+   full size, and the confirmation dialog is the real guard against a
+   stray press. */
+#hide {
+  position: fixed;
+  top: 8px;
+  right: 8px;
+  z-index: 1;
+  width: 40px;
+  height: 40px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.35);
+  color: #dddddd;
+  font: 22px/40px system-ui, sans-serif;
+  -webkit-appearance: none;
+  appearance: none;
+  opacity: 0.25;
+  transition: opacity 0.2s;
+  cursor: pointer;
+}
+
+#hide:hover,
+#hide:focus,
+#hide:active {
+  opacity: 1;
+}
+
 /* The debug plate, toggled with D. HTML rather than canvas so its text
    can be selected and copied off the wall. */
 #debug {

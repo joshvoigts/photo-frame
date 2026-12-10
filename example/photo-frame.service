@@ -23,6 +23,9 @@ ExecStart=%h/photo-frame/target/release/photo-frame 0.0.0.0:8124
 # Any setting from the README can go here. PHOTO_ROOT defaults to
 # "photos" inside the working directory.
 #Environment=PHOTO_ROOT=/mnt/photos
+# A relative PHOTO_HIDDEN is inside PHOTO_ROOT, where the hide button
+# moves photos. Dotfolders are never scanned, so .hidden stays hidden.
+#Environment=PHOTO_HIDDEN=.hidden
 #Environment=PHOTO_WIDTH=2048
 #Environment=PHOTO_HEIGHT=1536
 #Environment=PHOTO_QUALITY=92

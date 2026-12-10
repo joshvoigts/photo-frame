@@ -10,6 +10,10 @@ pub struct Config {
   pub addr: String,
   /// Root of the photo tree. Subfolders are walked recursively.
   pub root: PathBuf,
+  /// Folder the hide button moves a photo into. A relative value is
+  /// inside the photo root; the default is a dotfolder, which the scan
+  /// skips, so hidden photos never come back.
+  pub hidden: PathBuf,
   /// Size every photo is rendered at, in pixels.
   pub width: u32,
   pub height: u32,
@@ -48,11 +52,23 @@ impl Config {
         .and_then(|value| value.parse().ok())
         .unwrap_or(default)
     };
+    let root = PathBuf::from(
+      get("PHOTO_ROOT").unwrap_or_else(|| "photos".to_string()),
+    );
+    let hidden = {
+      let path = PathBuf::from(
+        get("PHOTO_HIDDEN").unwrap_or_else(|| ".hidden".to_string()),
+      );
+      if path.is_absolute() {
+        path
+      } else {
+        root.join(path)
+      }
+    };
     Config {
       addr,
-      root: PathBuf::from(
-        get("PHOTO_ROOT").unwrap_or_else(|| "photos".to_string()),
-      ),
+      root,
+      hidden,
       // The frame size and quality are the whole transfer cost: one
       // slide is a single JPEG of width x height pixels.
       width: number("PHOTO_WIDTH", 1024).clamp(1, 4096) as u32,
@@ -95,6 +111,9 @@ mod tests {
     // publish the library to the network on its own.
     assert_eq!(cfg.addr, "127.0.0.1:8124");
     assert_eq!(cfg.root, PathBuf::from("photos"));
+    // Inside the tree, so hidden photos travel with the drive, and a
+    // dotfolder, so the scan never picks them up again.
+    assert_eq!(cfg.hidden, PathBuf::from("photos/.hidden"));
     assert_eq!((cfg.width, cfg.height), (1024, 768));
     assert_eq!(cfg.quality, 92);
     assert_eq!(cfg.interval, Duration::from_secs(10));
@@ -107,6 +126,7 @@ mod tests {
   fn reads_overrides() {
     let cfg = parse(&[
       ("PHOTO_ROOT", "/mnt/photos"),
+      ("PHOTO_HIDDEN", "away"),
       ("PHOTO_WIDTH", "800"),
       ("PHOTO_QUALITY", "70"),
       ("PHOTO_INTERVAL", "3"),
@@ -114,6 +134,11 @@ mod tests {
       ("PHOTO_SEED", "42"),
     ]);
     assert_eq!(cfg.root, PathBuf::from("/mnt/photos"));
+    assert_eq!(
+      cfg.hidden,
+      PathBuf::from("/mnt/photos/away"),
+      "a relative hidden folder lives inside the tree"
+    );
     assert_eq!((cfg.width, cfg.height), (800, 768));
     assert_eq!(cfg.quality, 70);
     assert_eq!(cfg.interval, Duration::from_secs(3));
@@ -138,6 +163,12 @@ mod tests {
 
   /// A systemd unit names the executable and carries no command line, so
   /// a deployed server has to be able to hear its address from here.
+  #[test]
+  fn an_absolute_hidden_folder_stays_where_it_says() {
+    let cfg = parse(&[("PHOTO_HIDDEN", "/mnt/trash")]);
+    assert_eq!(cfg.hidden, PathBuf::from("/mnt/trash"));
+  }
+
   #[test]
   fn address_can_come_from_the_environment() {
     let cfg = parse(&[("PHOTO_ADDR", "0.0.0.0:8124")]);

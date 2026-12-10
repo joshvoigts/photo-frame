@@ -65,6 +65,7 @@ var shown = BLANK; // index painted right now
 var heard = 0; // last word from the server, 0 until there has been one
 var socket = null;
 var syncTimer = 0;
+var hideButton = document.querySelector('#hide');
 
 // ---------------------------------------------------------------
 // Drawing
@@ -189,6 +190,11 @@ function onFrame(buffer) {
   if (buffer.byteLength <= HEADER) return;
   var index = new DataView(buffer).getUint32(0, true);
 
+  // A hidden photo leaves the order, so a frame that was still decoding
+  // when the count changed may now name a different photo. The count is
+  // the tell, and such a frame is dropped rather than painted.
+  var era = view.total;
+
   // Hand the bytes to an Image so the browser's own decoder does the work
   // off the main thread; drawImage then blits the decoded bitmap without
   // a line of per-pixel JavaScript. A Uint8Array is the Blob part older
@@ -199,6 +205,7 @@ function onFrame(buffer) {
   var photo = new Image();
   photo.onload = function () {
     URL.revokeObjectURL(url);
+    if (view.total !== era) return;
     cache.set(index, photo);
     trim();
     if (index === view.index) {
@@ -234,6 +241,10 @@ function trim() {
 // ---------------------------------------------------------------
 
 function onState(state) {
+  // A hidden photo leaves the order, so every position after it now
+  // names a different file. The count is the tell, and dropping the
+  // cache is cheaper than working out which frames shifted.
+  if (state.total !== view.total) cache.clear();
   view = state;
   loaded = true;
   trim();
@@ -353,6 +364,21 @@ function onKeyDown(event) {
 }
 
 // ---------------------------------------------------------------
+// Hiding
+// ---------------------------------------------------------------
+
+// Hiding changes the photo library itself, so it asks first: a stray tap
+// on a wall display should never move a file. The server does the moving
+// and replies with a new state, which shifts every later photo.
+function onHideClick() {
+  if (view.total === 0) return;
+  if (!window.confirm('Hide ' + (view.name || 'this photo') + '?')) {
+    return;
+  }
+  send({ type: 'hide' });
+}
+
+// ---------------------------------------------------------------
 // Wiring
 // ---------------------------------------------------------------
 
@@ -362,6 +388,7 @@ window.addEventListener('orientationchange', function () {
   setTimeout(resize, 200);
 });
 window.addEventListener('keydown', onKeyDown);
+hideButton.addEventListener('click', onHideClick, false);
 // A wall display wakes up mid-slide: repaint whatever we already hold
 // instead of waiting for the next message.
 document.addEventListener('visibilitychange', function () {

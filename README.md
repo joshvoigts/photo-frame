@@ -14,6 +14,7 @@ Then open `http://<host>:8124/` on the display and put the browser fullscreen �
 | --- | --- | --- |
 | `PHOTO_ADDR` | `127.0.0.1:8124` | `host:port` to listen on; see below |
 | `PHOTO_ROOT` | `photos` | root of the photo tree; subfolders are walked recursively |
+| `PHOTO_HIDDEN` | `.hidden` inside `PHOTO_ROOT` | where the hide button moves photos; a relative value is inside the root |
 | `PHOTO_WIDTH` / `PHOTO_HEIGHT` | `1024` / `768` | size every photo is rendered at |
 | `PHOTO_QUALITY` | `92` | JPEG quality of the frame, 1-100 |
 | `PHOTO_INTERVAL` | `10` | seconds each photo stays up |
@@ -73,6 +74,10 @@ Stick to a port at or above 1024. A user service runs as your ordinary account, 
 **The next frame is ready before it is needed.** After every change the server renders the current photo, then the next, then the previous, one render at a time on a blocking thread. A rendered frame is cached, so the interval expiring is just a pointer move: the pixels are already on the client. The cache holds the photos either side of the current one.
 
 **Swiping holds the slideshow.** A swipe sends `step`, which moves the index and sets a resume time two minutes out. Every further swipe pushes it out again. When it expires the server restarts the interval from zero, so the photo the viewer stopped on still gets its full time on screen. All timing derives from two instants — when the current photo went up, and when the pause ends — so there is no per-client state to keep in sync, and multiple displays stay on the same photo.
+
+**Hiding moves a file, not a slide.** The faint × in the top-right corner asks before it does anything. Confirmed, the server renames the photo into `PHOTO_HIDDEN`, keeping its path relative to the root so `trip/IMG_0001.jpg` and `party/IMG_0001.jpg` stay apart, and numbering a name that is already there rather than overwriting it. The photo leaves the in-memory order, the slideshow carries on with the one after it, and every display drops its frame cache, because positions after the gap now name different files. Nothing is deleted: move the file back and restart to see it again. The default folder is a dotfolder inside the root precisely because the scan ignores dotfolders, so a hidden photo cannot walk back in; a custom folder inside the root is skipped by the scan too. Any display that can reach the port can hide a photo — the frame has no other security than the network it is on.
+
+**With `photo-collect`.** If the frame shows the `final/` folder that `photo-collect` writes, set `PHOTO_HIDDEN` (as an absolute path) to that tool's `exclude/` folder. `photo-collect` reconciles by file name across `final`, `review` and `exclude`, so a JPEG in `exclude/` is read as the human exclusion it already documents: the row becomes `excluded` while the model's `keep` decision stays on record, and an excluded row is never placed again. Left in the default `.hidden` inside `final/`, the move looks instead like a placed output that has gone missing, so the next `ingest` re-creates the photo in `final/` and `photo-collect check` exits non-zero — nothing is lost, but the hide does not stick. Don't hide while an `ingest` is already running: a run that has passed its audit can put the JPEG back.
 
 **Idle means idle.** With no display connected the slideshow holds its photo: no ticking, no decoding, no encoding, and the first frame is not even rendered until someone joins. A display that connects starts a fresh interval on the photo that was already showing, so it gets the full time rather than catching the tail of an interval that ran while nobody was there.
 

@@ -5,6 +5,8 @@ use crate::protocol::{state, welcome, Command, SlideState};
 use futures_channel::mpsc::{UnboundedReceiver, UnboundedSender};
 use std::{
   collections::{HashMap, HashSet},
+  fs, io,
+  path::{Path, PathBuf},
   time::{Duration, Instant},
 };
 use tokio::time::{interval, MissedTickBehavior};
@@ -47,6 +49,10 @@ pub struct Slideshow {
   failed: HashSet<usize>,
   /// The index being rendered right now, if any.
   preparing: Option<usize>,
+  /// Bumped whenever a photo leaves the order. Renders report the epoch
+  /// they started in, because a position alone stops meaning the same
+  /// photo once the photos before it shift down.
+  epoch: u64,
   clients: Vec<UnboundedSender<Message>>,
 }
 
@@ -76,6 +82,7 @@ impl Slideshow {
       frames: HashMap::new(),
       failed: HashSet::new(),
       preparing: None,
+      epoch: 0,
       clients: Vec::new(),
     }
   }
@@ -201,20 +208,27 @@ impl Slideshow {
     }
   }
 
-  fn prepared(&mut self, index: usize, frame: Bytes) {
-    if self.preparing == Some(index) {
-      self.preparing = None;
+  fn prepared(&mut self, epoch: u64, index: usize, frame: Bytes) {
+    // A render still in flight when a photo was hidden now holds a frame
+    // for a position that shows a different photo; drop it rather than
+    // cache the wrong picture under the right index.
+    if epoch != self.epoch || self.preparing != Some(index) {
+      return;
     }
+    self.preparing = None;
     self.frames.insert(index, frame);
     if index == self.index {
       self.publish_frame();
     }
   }
 
-  fn failed(&mut self, index: usize, now: Instant) {
-    if self.preparing == Some(index) {
-      self.preparing = None;
+  fn failed(&mut self, epoch: u64, index: usize, now: Instant) {
+    // As with `prepared`: a stale failure would mark a good photo broken
+    // and move the slideshow past it.
+    if epoch != self.epoch || self.preparing != Some(index) {
+      return;
     }
+    self.preparing = None;
     self.failed.insert(index);
     // A broken photo must not wedge the frame on black, so move past it.
     if index == self.index && self.failed.len() < self.library.len() {
@@ -222,6 +236,44 @@ impl Slideshow {
       self.publish_state();
       self.publish_frame();
     }
+  }
+
+  /// Moves the photo on screen into the hidden folder, then carries on
+  /// with the photo that followed it. Keeping the relative path means two
+  /// `IMG_0001.jpg` from different folders stay apart, and a name already
+  /// put away is numbered rather than overwritten. A failed move leaves
+  /// the photo where it is, and the slideshow untouched. On one
+  /// filesystem the move is a metadata rename, so it is cheap enough to
+  /// do here rather than add a round trip through a render-style task.
+  fn hide(&mut self, now: Instant) {
+    if self.library.is_empty() {
+      return;
+    }
+    let from = self.library.path(self.index).to_path_buf();
+    let to =
+      free_name(&self.cfg.hidden.join(self.library.name(self.index)));
+    if let Err(err) = move_photo(&from, &to) {
+      eprintln!("could not hide {}: {err}", from.display());
+      return;
+    }
+    debug!("hid {} as {}", from.display(), to.display());
+    self.library.remove(self.index);
+    // The gap now holds the photo that followed it; removing the last
+    // photo wraps back to the first.
+    self.index = if self.library.is_empty() {
+      0
+    } else {
+      self.index % self.library.len()
+    };
+    // Every position after the gap names a different file, so no cached
+    // frame can be trusted, and no render in flight reports a position
+    // that still means what it did when it started.
+    self.frames.clear();
+    self.failed.clear();
+    self.preparing = None;
+    self.epoch += 1;
+    self.changed_at = now;
+    self.publish_state();
   }
 
   fn publish_state(&mut self) {
@@ -271,6 +323,7 @@ impl Slideshow {
     let path = self.library.path(index).to_path_buf();
     let (width, height) = (self.cfg.width, self.cfg.height);
     let quality = self.cfg.quality;
+    let epoch = self.epoch;
     let cmds = self.cmds.clone();
     // Decoding and scaling a full-size photo is far too slow for the
     // async loop, so it happens on a blocking thread and reports back.
@@ -292,11 +345,11 @@ impl Slideshow {
             started.elapsed().as_millis(),
             frame.len() / 1024
           );
-          Command::Prepared(index, frame)
+          Command::Prepared(epoch, index, frame)
         }
         Err(err) => {
           eprintln!("skipping {}: {err}", path.display());
-          Command::Failed(index)
+          Command::Failed(epoch, index)
         }
       };
       cmds.unbounded_send(cmd).ok();
@@ -308,9 +361,12 @@ impl Slideshow {
     match cmd {
       Command::Join(tx) => self.join(tx),
       Command::Step(delta) => self.step(i64::from(delta), now),
+      Command::Hide => self.hide(now),
       Command::Sync(tx) => self.sync(tx),
-      Command::Prepared(index, frame) => self.prepared(index, frame),
-      Command::Failed(index) => self.failed(index, now),
+      Command::Prepared(epoch, index, frame) => {
+        self.prepared(epoch, index, frame)
+      }
+      Command::Failed(epoch, index) => self.failed(epoch, index, now),
     }
     self.prepare();
   }
@@ -328,6 +384,35 @@ impl Slideshow {
     }
     self.prepare();
   }
+}
+
+/// Renames a photo into the hidden folder, creating the subfolders its
+/// relative path needs. On one filesystem a rename is metadata only: no
+/// copying, no re-encoding, and the file keeps its own timestamp.
+fn move_photo(from: &Path, to: &Path) -> io::Result<()> {
+  if let Some(parent) = to.parent() {
+    fs::create_dir_all(parent)?;
+  }
+  fs::rename(from, to)
+}
+
+/// `path`, or `path` numbered `-1`, `-2`... where something already sits,
+/// so hiding one photo never destroys another already put away.
+fn free_name(path: &Path) -> PathBuf {
+  let mut candidate = path.to_path_buf();
+  let mut n = 0;
+  while candidate.exists() {
+    n += 1;
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    candidate = match path.extension() {
+      Some(ext) => path.with_file_name(format!(
+        "{stem}-{n}.{}",
+        ext.to_string_lossy()
+      )),
+      None => path.with_file_name(format!("{stem}-{n}")),
+    };
+  }
+  candidate
 }
 
 pub async fn slideshow_loop(
@@ -368,7 +453,8 @@ mod tests {
     for index in 0..count {
       fs::write(dir.join(format!("{index}.jpg")), b"x").unwrap();
     }
-    let library = Library::scan(&dir, 0).unwrap();
+    let library =
+      Library::scan(&dir, 0, &dir.join(".hidden")).unwrap();
     fs::remove_dir_all(&dir).unwrap();
     let cfg = Config::parse(Some("0.0.0.0:0".to_string()), |_| None);
     Slideshow::new(cfg, library, unbounded().0)
@@ -512,6 +598,124 @@ mod tests {
     );
   }
 
+  /// A slideshow over a live scratch tree, so hiding can actually move
+  /// files. The caller removes the returned folder when done.
+  fn living(name: &str, files: &[&str]) -> (Slideshow, PathBuf) {
+    let dir = std::env::temp_dir().join(format!(
+      "photo-frame-hide-{}-{name}",
+      std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    for file in files {
+      let path = dir.join(file);
+      if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+      }
+      fs::write(&path, b"x").unwrap();
+    }
+    let hidden = dir.join(".hidden");
+    let library = Library::scan(&dir, 0, &hidden).unwrap();
+    let mut cfg =
+      Config::parse(Some("0.0.0.0:0".to_string()), |_| None);
+    cfg.hidden = hidden;
+    (Slideshow::new(cfg, library, unbounded().0), dir)
+  }
+
+  #[test]
+  fn hiding_moves_the_photo_out_and_shows_the_next() {
+    let (mut show, dir) = living("out", &["a.jpg", "b.jpg", "c.jpg"]);
+    let gone = show.library.path(show.index).to_path_buf();
+    let relative = show.library.name(show.index);
+    let next = show
+      .library
+      .path((show.index + 1) % show.library.len())
+      .to_path_buf();
+    show.frames.insert(show.index, Bytes::from_static(b"f"));
+
+    show.hide(Instant::now());
+
+    assert!(!gone.exists(), "the file left the photo tree");
+    assert!(
+      dir.join(".hidden").join(&relative).exists(),
+      "and sits under the hidden folder at its relative path"
+    );
+    assert_eq!(show.library.len(), 2);
+    assert_eq!(
+      show.library.path(show.index),
+      next.as_path(),
+      "the photo after the gap takes its place"
+    );
+    assert!(
+      show.frames.is_empty(),
+      "shifted indices invalidate the cache"
+    );
+    fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[test]
+  fn hiding_the_last_photo_wraps_to_the_first() {
+    let (mut show, dir) =
+      living("wrap", &["a.jpg", "b.jpg", "c.jpg"]);
+    show.index = 2;
+    let first = show.library.path(0).to_path_buf();
+    show.hide(Instant::now());
+    assert_eq!(show.index, 0);
+    assert_eq!(show.library.path(0), first);
+    fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[test]
+  fn hiding_never_overwrites_a_photo_already_put_away() {
+    let (mut show, dir) = living("clash", &["a.jpg"]);
+    let name = show.library.name(0);
+    let hidden = dir.join(".hidden");
+    fs::create_dir_all(&hidden).unwrap();
+    fs::write(hidden.join(&name), b"old").unwrap();
+
+    show.hide(Instant::now());
+
+    assert_eq!(
+      fs::read(hidden.join(&name)).unwrap(),
+      b"old",
+      "the photo already there is untouched"
+    );
+    assert!(
+      hidden.join("a-1.jpg").exists(),
+      "the new one is numbered instead"
+    );
+    fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[test]
+  fn a_render_from_before_a_hide_is_dropped() {
+    let (mut show, dir) = living("stale", &["a.jpg", "b.jpg"]);
+    let stale = show.epoch;
+    show.hide(Instant::now());
+    // A render that started before the hide reports the position the
+    // next photo now occupies; only the epoch tells them apart.
+    show.preparing = Some(show.index);
+    show.prepared(stale, show.index, Bytes::from_static(b"stale"));
+    assert!(
+      show.frames.is_empty(),
+      "a removed photo's pixels never come back"
+    );
+    show.preparing = Some(show.index);
+    show.failed(stale, show.index, Instant::now());
+    assert!(
+      !show.failed.contains(&show.index),
+      "and a stale failure cannot skip a good photo"
+    );
+    fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[test]
+  fn hiding_an_empty_library_is_a_no_op() {
+    let mut show = slideshow("none", 0);
+    show.hide(Instant::now());
+    assert_eq!(show.state().total, 0);
+  }
+
   /// The whole pipeline through the command channel: a display joins,
   /// gets the state, then real pixels, then pages with a swipe.
   #[tokio::test]
@@ -532,7 +736,8 @@ mod tests {
       }
       photo.save(dir.join(name)).unwrap();
     }
-    let library = Library::scan(&dir, 0).unwrap();
+    let library =
+      Library::scan(&dir, 0, &dir.join(".hidden")).unwrap();
     assert_eq!(library.len(), 2);
     let first_name = library.name(0);
     let cfg = Config::parse(Some("0.0.0.0:0".to_string()), |_| None);

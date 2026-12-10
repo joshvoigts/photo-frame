@@ -116,6 +116,9 @@ async fn client_loop(
           Some(ClientMsg::Sync) => {
             cmds.unbounded_send(Command::Sync(tx.clone())).ok();
           }
+          Some(ClientMsg::Hide) => {
+            cmds.unbounded_send(Command::Hide).ok();
+          }
           None => {}
         }
       }

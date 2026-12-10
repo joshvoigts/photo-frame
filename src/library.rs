@@ -28,8 +28,14 @@ pub struct Library {
 }
 
 impl Library {
-  /// Walks `root` for photos and sorts them into display order.
-  pub fn scan(root: &Path, seed: u64) -> io::Result<Library> {
+  /// Walks `root` for photos and sorts them into display order. `hidden`
+  /// is skipped even when it sits inside the tree under a name that is not
+  /// a dotfolder, so photos put away are never scanned back in.
+  pub fn scan(
+    root: &Path,
+    seed: u64,
+    hidden: &Path,
+  ) -> io::Result<Library> {
     if !root.is_dir() {
       return Err(Error::new(
         ErrorKind::NotFound,
@@ -37,7 +43,7 @@ impl Library {
       ));
     }
     let mut photos = Vec::new();
-    walk(root, 0, &mut photos);
+    walk(root, 0, hidden, &mut photos);
     let mut keyed: Vec<(u64, PathBuf)> = photos
       .into_iter()
       .map(|path| {
@@ -80,9 +86,21 @@ impl Library {
       .to_string_lossy()
       .into_owned()
   }
+
+  /// Drops the photo at `index`, which the caller keeps in range. The
+  /// position now holds the photo that followed it, and every later
+  /// photo shifts down one, so callers must not reuse cached positions.
+  pub fn remove(&mut self, index: usize) {
+    self.photos.remove(index);
+  }
 }
 
-fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+fn walk(
+  dir: &Path,
+  depth: usize,
+  hidden: &Path,
+  out: &mut Vec<PathBuf>,
+) {
   if depth > MAX_DEPTH {
     return;
   }
@@ -103,10 +121,24 @@ fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
       continue;
     };
     if meta.is_dir() {
-      walk(&path, depth + 1, out);
+      // Compared by canonical path so the spelling of PHOTO_ROOT and
+      // PHOTO_HIDDEN does not matter.
+      if same_dir(&path, hidden) {
+        continue;
+      }
+      walk(&path, depth + 1, hidden, out);
     } else if meta.is_file() && is_photo(&path) {
       out.push(path);
     }
+  }
+}
+
+/// True when both paths name the same folder. Canonicalize where the
+/// filesystem allows it, and fall back to the spelling.
+fn same_dir(a: &Path, b: &Path) -> bool {
+  match (fs::canonicalize(a), fs::canonicalize(b)) {
+    (Ok(a), Ok(b)) => a == b,
+    _ => a == b,
   }
 }
 
@@ -173,6 +205,12 @@ mod tests {
       .collect()
   }
 
+  /// Scans with a hidden folder no test has to create; the scan's own
+  /// dotfolder rule covers it either way.
+  fn scan(dir: &Path, seed: u64) -> io::Result<Library> {
+    Library::scan(dir, seed, &dir.join(".hidden"))
+  }
+
   #[test]
   fn walks_subfolders_and_ignores_other_files() {
     let dir = scratch("walk");
@@ -182,7 +220,7 @@ mod tests {
     touch(&dir, "trip/notes.txt");
     touch(&dir, "trip/clip.mp4");
     touch(&dir, ".thumbnails/hidden.jpg");
-    let library = Library::scan(&dir, 0).unwrap();
+    let library = scan(&dir, 0).unwrap();
     assert_eq!(library.len(), 3, "only the three photos count");
     fs::remove_dir_all(&dir).unwrap();
   }
@@ -193,8 +231,8 @@ mod tests {
     for index in 0..12 {
       touch(&dir, &format!("img{index}.jpg"));
     }
-    let first = names(&Library::scan(&dir, 7).unwrap());
-    let second = names(&Library::scan(&dir, 7).unwrap());
+    let first = names(&scan(&dir, 7).unwrap());
+    let second = names(&scan(&dir, 7).unwrap());
     assert_eq!(first, second);
     fs::remove_dir_all(&dir).unwrap();
   }
@@ -203,8 +241,43 @@ mod tests {
   fn names_are_relative_to_the_root() {
     let dir = scratch("names");
     touch(&dir, "trip/beach.jpg");
-    let library = Library::scan(&dir, 0).unwrap();
+    let library = scan(&dir, 0).unwrap();
     assert_eq!(library.name(0), "trip/beach.jpg");
+    fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[test]
+  fn the_hidden_folder_is_not_scanned_back_in() {
+    let dir = scratch("hidden");
+    touch(&dir, "keep.jpg");
+    touch(&dir, "away/put.jpg");
+    let library = Library::scan(&dir, 0, &dir.join("away")).unwrap();
+    assert_eq!(
+      library.len(),
+      1,
+      "a hidden folder is never a photo source"
+    );
+    assert_eq!(library.name(0), "keep.jpg");
+    fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[test]
+  fn removing_a_photo_keeps_the_rest_in_order() {
+    let dir = scratch("remove");
+    for index in 0..5 {
+      touch(&dir, &format!("img{index}.jpg"));
+    }
+    let mut library = scan(&dir, 0).unwrap();
+    let before = names(&library);
+    library.remove(2);
+    let after = names(&library);
+    let expected: Vec<PathBuf> = before
+      .into_iter()
+      .enumerate()
+      .filter(|(index, _)| *index != 2)
+      .map(|(_, path)| path)
+      .collect();
+    assert_eq!(after, expected, "the photo after the gap moves up");
     fs::remove_dir_all(&dir).unwrap();
   }
 
@@ -214,9 +287,9 @@ mod tests {
     for index in 0..12 {
       touch(&dir, &format!("img{index}.jpg"));
     }
-    let before = names(&Library::scan(&dir, 3).unwrap());
+    let before = names(&scan(&dir, 3).unwrap());
     touch(&dir, "img99.jpg");
-    let after = names(&Library::scan(&dir, 3).unwrap());
+    let after = names(&scan(&dir, 3).unwrap());
     let kept: Vec<PathBuf> = after
       .into_iter()
       .filter(|path| before.contains(path))
@@ -237,8 +310,8 @@ mod tests {
     for index in 0..12 {
       touch(&dir, &format!("img{index}.jpg"));
     }
-    let first = names(&Library::scan(&dir, 0).unwrap());
-    let second = names(&Library::scan(&dir, 1).unwrap());
+    let first = names(&scan(&dir, 0).unwrap());
+    let second = names(&scan(&dir, 1).unwrap());
     assert_ne!(first, second);
     fs::remove_dir_all(&dir).unwrap();
   }
@@ -249,8 +322,8 @@ mod tests {
     for index in 0..12 {
       touch(&dir, &format!("img{index}.jpg"));
     }
-    let direct = Library::scan(&dir, 5).unwrap();
-    let dotted = Library::scan(&dir.join("."), 5).unwrap();
+    let direct = scan(&dir, 5).unwrap();
+    let dotted = scan(&dir.join("."), 5).unwrap();
     let files = |library: &Library| -> Vec<String> {
       (0..library.len())
         .map(|index| {
@@ -267,7 +340,7 @@ mod tests {
   fn a_missing_root_is_an_error() {
     let dir = scratch("missing");
     let gone = dir.join("nope");
-    assert!(Library::scan(&gone, 0).is_err());
+    assert!(scan(&gone, 0).is_err());
     fs::remove_dir_all(&dir).unwrap();
   }
 
