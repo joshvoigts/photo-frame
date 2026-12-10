@@ -57,7 +57,7 @@ impl Config {
       // slide is a single JPEG of width x height pixels.
       width: number("PHOTO_WIDTH", 1024).clamp(1, 4096) as u32,
       height: number("PHOTO_HEIGHT", 768).clamp(1, 4096) as u32,
-      quality: number("PHOTO_QUALITY", 85).clamp(1, 100) as u8,
+      quality: number("PHOTO_QUALITY", 92).clamp(1, 100) as u8,
       interval: Duration::from_secs(
         number("PHOTO_INTERVAL", 10).max(1),
       ),
@@ -96,7 +96,7 @@ mod tests {
     assert_eq!(cfg.addr, "127.0.0.1:8124");
     assert_eq!(cfg.root, PathBuf::from("photos"));
     assert_eq!((cfg.width, cfg.height), (1024, 768));
-    assert_eq!(cfg.quality, 85);
+    assert_eq!(cfg.quality, 92);
     assert_eq!(cfg.interval, Duration::from_secs(10));
     assert_eq!(cfg.pause, Duration::from_secs(120));
     // Unset, so each run picks its own order.

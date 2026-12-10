@@ -15,7 +15,7 @@ Then open `http://<host>:8124/` on the display and put the browser fullscreen �
 | `PHOTO_ADDR` | `127.0.0.1:8124` | `host:port` to listen on; see below |
 | `PHOTO_ROOT` | `photos` | root of the photo tree; subfolders are walked recursively |
 | `PHOTO_WIDTH` / `PHOTO_HEIGHT` | `1024` / `768` | size every photo is rendered at |
-| `PHOTO_QUALITY` | `85` | JPEG quality of the frame, 1-100 |
+| `PHOTO_QUALITY` | `92` | JPEG quality of the frame, 1-100 |
 | `PHOTO_INTERVAL` | `10` | seconds each photo stays up |
 | `PHOTO_PAUSE` | `120` | seconds the slideshow holds after a manual swipe |
 | `PHOTO_SEED` | drawn each run | salt for the display order; set it to pin the order |
@@ -66,7 +66,7 @@ Stick to a port at or above 1024. A user service runs as your ordinary account, 
 
 **A photo that is already the frame is sent as it stands.** If a file is a JPEG at exactly the frame size with no EXIF rotation left in it, there is nothing to do: scaling it would be a copy, the letterbox would be empty, and re-encoding it would only lose detail. The server reads the header, sees the size already matches, and sends the file's bytes untouched — no decode, no encode, one read per slide. So the tree can be prepared ahead of time with any tool at `PHOTO_WIDTH` x `PHOTO_HEIGHT`, black bars baked in, and the server then does no image work at all. Prepared at any other size it renders as usual: the check is against the current frame size, so there is no cache to go stale when `PHOTO_WIDTH` changes.
 
-**Why JPEG and not gzip.** The frame is photographic, so deflate finds almost nothing to remove — a few percent on raw pixels, and it would also need a decompressor the display may not have. JPEG drops the high-frequency detail the eye cannot see and gets 15-30x smaller, and the browser decodes it natively, off the main thread, on an image a twentieth of the size. The cost is a second lossy pass on an already-scaled frame, which at quality 85 is invisible at normal viewing distance.
+**Why JPEG and not gzip.** The frame is photographic, so deflate finds almost nothing to remove — a few percent on raw pixels, and it would also need a decompressor the display may not have. JPEG drops the high-frequency detail the eye cannot see and gets 15-30x smaller, and the browser decodes it natively, off the main thread, on an image a twentieth of the size. The cost is a second lossy pass on an already-scaled frame, which at quality 92 is invisible at normal viewing distance.
 
 **The order is random once, then fixed.** Each photo's position comes from an FNV-1a hash of its path, salted by a seed, instead of a shuffle. The seed is drawn at startup and printed with the photo count, so every run of the server starts on a different photo; within a run the order never moves, so paging back and forth always lands on the photo that was showing, and a new photo only inserts itself where its hash lands — every other photo keeps its relative place. Set `PHOTO_SEED` to the printed seed to get that order back, or to any other number to reshuffle.
 
