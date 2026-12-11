@@ -56,8 +56,8 @@ body {
   opacity: 1;
 }
 
-/* The info plate, toggled with I. HTML rather than canvas so its text
-   can be selected and copied off the wall. */
+/* The info plate, shown with a swipe up or the I key. HTML rather than
+   canvas so its text can be selected and copied off the wall. */
 #info {
   position: fixed;
   left: 8px;

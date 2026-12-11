@@ -33,14 +33,19 @@ var AHEAD = 2;
 // Horizontal travel, in CSS pixels, that counts as a page.
 var SWIPE = 40;
 
-// How far the finger may travel, in CSS pixels, and still count as a tap.
-var TAP = 12;
+// Vertical travel, in CSS pixels, that shows or hides the info plate.
+// Longer than SWIPE on purpose: paging is what this frame is for, so a
+// vertical drag has to be a deliberate one before it means anything.
+var SWIPE_V = 60;
 
-// How quickly three taps must follow each other, in milliseconds.
-var TAP_WINDOW = 700;
+// How much further one axis must lead the other before a drag is read as
+// vertical rather than horizontal. This is the bias towards paging: a
+// swipe that drifts upwards still pages, and one that drifts sideways
+// does not reveal.
+var LEAD = 1.5;
 
 // How long the info plate stays up once it is switched on, so a stray
-// triple tap cannot leave it on the wall for days.
+// swipe cannot leave it on the wall for days.
 var INFO_FOR = 60 * 1000;
 
 // How often the clock is read. The interval is at least a second, so
@@ -195,11 +200,17 @@ function renderInfo() {
   if (infoBox.textContent !== text) infoBox.textContent = text;
 }
 
-// The plate is not a mode anyone should be stuck in: a stray triple tap
-// puts it up, and `tick` takes it down again once its minute is up.
-function toggleInfo() {
-  infoUntil = infoUntil ? 0 : now() + INFO_FOR;
+// The plate is not a mode anyone should be stuck in: a swipe puts it up,
+// and `tick` takes it down again once its minute is up. Whether it is up
+// is `infoUntil` and nothing else, so showing and hiding are the same
+// assignment seen from two directions.
+function setInfo(on) {
+  infoUntil = on ? now() + INFO_FOR : 0;
   renderInfo();
+}
+
+function toggleInfo() {
+  setInfo(infoUntil === 0);
 }
 
 function hint(text) {
@@ -467,11 +478,16 @@ function send(msg) {
 
 // ---------------------------------------------------------------
 // Gestures
+//
+// Paging is the activity this frame exists for, so the two gestures are
+// not weighted equally. A drag pages whenever the horizontal travel leads
+// and clears SWIPE. A vertical drag has to clear the longer SWIPE_V *and*
+// out-lead the horizontal by LEAD before it shows or hides the plate.
+// Between the two bars a drag does nothing rather than guessing, which is
+// the cheap way to be wrong about an ambiguous swipe.
 // ---------------------------------------------------------------
 
 var touch = null;
-var lastTap = 0;
-var taps = 0;
 
 function onTouchStart(event) {
   if (event.touches.length !== 1) {
@@ -482,36 +498,22 @@ function onTouchStart(event) {
   touch = { x: first.clientX, y: first.clientY };
 }
 
-// A tap pages nothing, so it is free to be a gesture of its own: three in
-// quick succession toggle the info plate, the touch answer to the I key.
-// The window is short enough that three separate taps on a photo do not
-// trip it, and long enough for a slow triple tap.
-function tap() {
-  var t = now();
-  taps = t - lastTap > TAP_WINDOW ? 1 : taps + 1;
-  lastTap = t;
-  if (taps < 3) return;
-  taps = 0;
-  toggleInfo();
-}
-
 function onTouchEnd(event) {
   if (!touch) return;
   var last = event.changedTouches[0];
   var dx = last.clientX - touch.x;
   var dy = last.clientY - touch.y;
   touch = null;
-  // Barely moved: a tap, not a drag.
-  if (dx * dx + dy * dy < TAP * TAP) {
-    tap();
+  // Horizontal leads: a page, whatever else the finger did vertically.
+  if (Math.abs(dx) >= SWIPE && Math.abs(dx) >= Math.abs(dy)) {
+    page(dx < 0 ? 1 : -1);
     return;
   }
-  // Anything that moved breaks a run of taps.
-  taps = 0;
-  // Mostly-vertical drags are not pages either.
-  if (Math.abs(dx) < SWIPE) return;
-  if (Math.abs(dx) < Math.abs(dy) * 1.5) return;
-  page(dx < 0 ? 1 : -1);
+  // Vertical has to lead by more than that and clear its own longer bar.
+  // Up shows the plate and down hides it, the way the Photos app does.
+  if (Math.abs(dy) >= SWIPE_V && Math.abs(dy) >= Math.abs(dx) * LEAD) {
+    setInfo(dy < 0);
+  }
 }
 
 // `touch-action: none` is iOS 13 and later, so on the iPad 2 Safari still
@@ -523,17 +525,16 @@ function onTouchMove(event) {
 }
 
 function onTouchCancel() {
+  // The browser took the gesture, so there is no swipe to read.
   touch = null;
-  // The browser took the gesture, so whatever run of taps was going is over.
-  taps = 0;
 }
 
 function onKeyDown(event) {
   if (event.key === 'ArrowRight') page(1);
   else if (event.key === 'ArrowLeft') page(-1);
   else if (event.key === 'i' || event.key === 'I') {
-    // The keyboard half of the info toggle; a touch display triple-taps
-    // instead (see tap()).
+    // The keyboard half of the info toggle; a touch display swipes up and
+    // down instead (see onTouchEnd()).
     toggleInfo();
   }
 }
