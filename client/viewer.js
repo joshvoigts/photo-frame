@@ -330,13 +330,18 @@ function tick() {
 // ---------------------------------------------------------------
 // Paging
 //
-// A photo is pulled rather than cut. While one moves the glass holds two
-// of them — the one leaving and the one arriving — both shifted by the
-// same offset, and that one number is the whole state: the finger's
-// travel while a finger is down, an eased travel while a photo is
-// landing, and zero in every moment between. Nothing counts frames and
-// nothing has to remember where the photo started from but the offset
-// itself.
+// Two ways to change photo and only one of them moves. A finger on the
+// glass pulls the photo: while one moves the glass holds two of them —
+// the one leaving and the one arriving — both shifted by the same
+// offset, and that one number is the whole state: the finger's travel
+// while a finger is down, an eased travel while a photo is landing, and
+// zero in every moment between. Nothing counts frames and nothing has to
+// remember where the photo started from but the offset itself.
+//
+// The clock's own advance is a cut. There is no finger to pull from and
+// no travel to hand over to, so it only names the next photo; `reveal`
+// puts it on the glass the moment its bytes are there, and until then
+// the photo already held stays up rather than going black.
 // ---------------------------------------------------------------
 
 // The index `delta` places from `index`, wrapping in both directions, so
@@ -376,7 +381,8 @@ function pulling() {
 
 // Sends the glass to `to`, starting from `from` at `v` pixels a
 // millisecond. `dir` is the photo that lands when the travel ends, or 0
-// for a pull that springs back to where it came from.
+// for a pull that springs back to where it came from. Only a finger gets
+// here; the clock cuts instead, see `advance`.
 function travel(dir, from, v) {
   var to = -dir * pitch();
   // A pull that never moved and never meant anything. Note this is not
@@ -426,26 +432,24 @@ function step() {
   paint();
 }
 
-// Moves the slideshow on by `delta` photos. One travels; several — a
-// display that slept through its own intervals — jump, because animating
-// an hour of slides would be its own kind of broken.
+// Moves the slideshow on by `delta` photos, with nothing moving: the
+// index changes and the glass swaps as soon as the photo is there to be
+// drawn. A display that slept through its own intervals lands the same
+// way as one that watched the clock, and an hour of slides is never
+// animated.
 function advance(delta) {
-  if (Math.abs(delta) === 1) {
-    travel(delta, 0, 0);
-    return;
-  }
   view.index = neighbour(view.index, delta);
   prefetch();
 }
 
-// Paging by hand — a swipe that committed, an arrow key. It moves this
-// display only: whatever other glass is on the wall keeps its own place.
+// Paging by key. It moves this display only: whatever other glass is on
+// the wall keeps its own place.
 function page(delta) {
   if (view.total === 0 || drag || slide) return;
   advance(delta);
   view.pausedUntil = now() + view.pause_ms;
-  // Ask at once rather than at the next tick, so the photo under the
-  // finger is the first thing on the wire.
+  // Ask at once rather than at the next tick, so the photo is the first
+  // thing on the wire.
   prefetch();
 }
 
