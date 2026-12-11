@@ -32,6 +32,12 @@ var KEEP = 2;
 // Horizontal travel, in CSS pixels, that counts as a page.
 var SWIPE = 40;
 
+// How far the finger may travel, in CSS pixels, and still count as a tap.
+var TAP = 12;
+
+// How quickly three taps must follow each other, in milliseconds.
+var TAP_WINDOW = 700;
+
 // How long to wait for the current frame before asking for it again.
 var SYNC_AFTER = 2000;
 
@@ -46,6 +52,10 @@ var BLACKOUT = 10 * 60 * 1000;
 // flips, so this can be frequent without waking the canvas.
 var WATCH = 5 * 1000;
 
+// How long the debug plate stays up once it is switched on, so a stray
+// triple tap cannot leave it on the wall for days.
+var DEBUG_FOR = 60 * 1000;
+
 // Frame header: the photo's index, little endian.
 var HEADER = 4;
 
@@ -57,7 +67,7 @@ var view = {
   name: '',
 };
 var loaded = false; // true once the server has said what it has
-var debug = false; // true while the overlay is up
+var debugUntil = 0; // when the plate takes itself down, 0 while it is off
 var debugBox = document.querySelector('#debug');
 var cache = new Map(); // photo index -> decoded frame
 var BLANK = -1; // the value of shown while the screen is blank on purpose
@@ -118,6 +128,12 @@ function blackout() {
 // one that reads the clock, and keeps the rule "the screen is blank exactly
 // while blackout() holds" true between messages.
 function watch() {
+  // The debug plate expires on the same clock tick, so an accidental
+  // activation cleans itself up without a timer of its own.
+  if (debugUntil !== 0 && Date.now() >= debugUntil) {
+    debugUntil = 0;
+    renderDebug();
+  }
   var quiet = blackout();
   if (quiet === (shown === BLANK)) return;
   shown = quiet ? BLANK : view.index;
@@ -160,8 +176,8 @@ function drawOverlays() {}
 // dragged out with a mouse. Only the words that changed are rewritten,
 // since replacing the text would drop whatever is selected.
 function renderDebug() {
-  debugBox.hidden = !debug;
-  if (!debug) return;
+  debugBox.hidden = debugUntil === 0;
+  if (debugUntil === 0) return;
   var lines = [
     view.name || '(no photo)',
     (view.index + 1) + ' of ' + view.total +
@@ -172,6 +188,13 @@ function renderDebug() {
   if (blackout()) lines.push('no answer from the server');
   var text = lines.join('\n');
   if (debugBox.textContent !== text) debugBox.textContent = text;
+}
+
+// The plate is not a mode anyone should be stuck in: a stray triple tap
+// puts it up, and `watch` takes it down again once its minute is up.
+function toggleDebug() {
+  debugUntil = debugUntil ? 0 : Date.now() + DEBUG_FOR;
+  renderDebug();
 }
 
 function hint(text) {
@@ -318,6 +341,8 @@ function page(delta) {
 }
 
 var touch = null;
+var lastTap = 0;
+var taps = 0;
 
 function onTouchStart(event) {
   if (event.touches.length !== 1) {
@@ -328,13 +353,33 @@ function onTouchStart(event) {
   touch = { x: first.clientX, y: first.clientY };
 }
 
+// A tap pages nothing, so it is free to be a gesture of its own: three in
+// quick succession toggle the debug plate, the touch answer to the D key.
+// The window is short enough that three separate taps on a photo do not
+// trip it, and long enough for a slow triple tap.
+function tap() {
+  var now = Date.now();
+  taps = now - lastTap > TAP_WINDOW ? 1 : taps + 1;
+  lastTap = now;
+  if (taps < 3) return;
+  taps = 0;
+  toggleDebug();
+}
+
 function onTouchEnd(event) {
   if (!touch) return;
   var last = event.changedTouches[0];
   var dx = last.clientX - touch.x;
   var dy = last.clientY - touch.y;
   touch = null;
-  // Taps and mostly-vertical drags are not pages.
+  // Barely moved: a tap, not a drag.
+  if (dx * dx + dy * dy < TAP * TAP) {
+    tap();
+    return;
+  }
+  // Anything that moved breaks a run of taps.
+  taps = 0;
+  // Mostly-vertical drags are not pages either.
   if (Math.abs(dx) < SWIPE) return;
   if (Math.abs(dx) < Math.abs(dy) * 1.5) return;
   page(dx < 0 ? 1 : -1);
@@ -350,16 +395,17 @@ function onTouchMove(event) {
 
 function onTouchCancel() {
   touch = null;
+  // The browser took the gesture, so whatever run of taps was going is over.
+  taps = 0;
 }
 
 function onKeyDown(event) {
   if (event.key === 'ArrowRight') page(1);
   else if (event.key === 'ArrowLeft') page(-1);
   else if (event.key === 'd' || event.key === 'D') {
-    // Turns the overlay on and off. A wall display usually has no keyboard,
-    // but when one is plugged in this is how you see what is on the glass.
-    debug = !debug;
-    renderDebug();
+    // The keyboard half of the debug toggle; a touch display triple-taps
+    // instead (see tap()).
+    toggleDebug();
   }
 }
 
