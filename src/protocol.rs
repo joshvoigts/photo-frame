@@ -1,79 +1,87 @@
-use futures_channel::mpsc::UnboundedSender;
 use serde::{Deserialize, Serialize};
 use tokio_tungstenite::tungstenite::{protocol::Message, Bytes};
 
-/// Everything a client needs to draw the right photo. It rides on both
-/// the welcome and every later update, so a client never has to infer
-/// where the slideshow is.
+/// Bytes before a photo's own bytes: its index, little endian. Frames can
+/// arrive out of order — a hide lands while one is still being read — so
+/// the client reads the index off the front rather than assuming.
+pub const HEADER: usize = 4;
+
+/// Everything a client needs before it can run its own slideshow. Which
+/// photo is up, and when to move on, is not in here: that belongs to the
+/// display, which asks for what it wants and keeps its own clock.
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
-pub struct SlideState {
-  /// Position in the deterministic photo order.
-  pub index: u32,
+pub struct Welcome {
   /// Size of the library, so the client can wrap when paging.
   pub total: u32,
-  /// Milliseconds per slide.
+  /// The order this library was scanned in. A restart draws a new seed
+  /// and so a new order, which makes every position name a different
+  /// file; the client compares this against the one it holds and drops
+  /// what it has when they disagree.
+  pub seed: u64,
+  /// Milliseconds per slide, the house default.
   pub interval_ms: u64,
-  /// True while a manual swipe holds the slideshow.
-  pub paused: bool,
-  /// Path of the current photo relative to the photo root, for the
-  /// on-screen info plate. Empty when the library holds nothing.
-  pub name: String,
+  /// Milliseconds a swipe holds the slideshow.
+  pub pause_ms: u64,
 }
 
 #[derive(Serialize)]
 #[serde(tag = "type")]
 pub enum ServerMsg {
-  /// Sent once on connect, carrying the same state as every update.
+  /// Sent once on connect.
   #[serde(rename = "welcome")]
-  Welcome { state: SlideState },
-  #[serde(rename = "state")]
-  State { state: SlideState },
+  Welcome(Welcome),
+  /// The name of a photo the client asked for. The pixels follow as a
+  /// binary message under the same index, so the pair may arrive in
+  /// either order and the client keys both by index.
+  #[serde(rename = "photo")]
+  Photo { index: u32, name: String },
+  /// A photo left the library. Every position at or after `index` now
+  /// names a different file, so a client drops what it holds and asks
+  /// again.
+  #[serde(rename = "removed")]
+  Removed { index: u32 },
 }
 
 /// A message from a client.
 #[derive(Deserialize, Debug, PartialEq, Eq)]
 #[serde(tag = "type")]
 pub enum ClientMsg {
-  /// A swipe: move `delta` photos and hold the slideshow.
-  #[serde(rename = "step")]
-  Step { delta: i32 },
-  /// Re-send the current photo, after a reconnect or a dropped frame.
-  #[serde(rename = "sync")]
-  Sync,
-  /// Move the current photo out of the slideshow and into the hidden
-  /// folder. The server decides which file that is; the client only knows
-  /// the position it is looking at.
+  /// Send the photo at `index`. A client asks for the photo it is
+  /// showing and for the ones it wants ready next.
+  #[serde(rename = "want")]
+  Want { index: u32 },
+  /// Move the photo at `index` out of the library and into the hidden
+  /// folder. The client names the photo it is looking at; the server
+  /// decides which file that is.
   #[serde(rename = "hide")]
-  Hide,
-}
-
-/// Work flowing from connection tasks into the slideshow task.
-pub enum Command {
-  Join(UnboundedSender<Message>),
-  Step(i32),
-  /// Move the photo on screen into the hidden folder.
-  Hide,
-  /// A client lost its frame; reply on this channel only.
-  Sync(UnboundedSender<Message>),
-  /// A rendered frame came back from a blocking render task. The epoch is
-  /// the library generation it started in, so a frame rendered before a
-  /// photo was hidden is dropped rather than cached at a position that
-  /// now names a different photo.
-  Prepared(u64, usize, Bytes),
-  /// A photo could not be decoded and should be skipped.
-  Failed(u64, usize),
+  Hide { index: u32 },
 }
 
 pub fn encode(msg: &ServerMsg) -> Message {
   Message::text(serde_json::to_string(msg).unwrap())
 }
 
-pub fn welcome(state: SlideState) -> Message {
-  encode(&ServerMsg::Welcome { state })
+pub fn welcome(state: Welcome) -> Message {
+  encode(&ServerMsg::Welcome(state))
 }
 
-pub fn state(state: SlideState) -> Message {
-  encode(&ServerMsg::State { state })
+pub fn photo(index: u32, name: &str) -> Message {
+  encode(&ServerMsg::Photo {
+    index,
+    name: name.to_string(),
+  })
+}
+
+pub fn removed(index: u32) -> Message {
+  encode(&ServerMsg::Removed { index })
+}
+
+/// A photo's bytes with its index in front, ready to send as one frame.
+pub fn frame(index: u32, bytes: &[u8]) -> Message {
+  let mut payload = Vec::with_capacity(HEADER + bytes.len());
+  payload.extend_from_slice(&index.to_le_bytes());
+  payload.extend_from_slice(bytes);
+  Message::binary(Bytes::from(payload))
 }
 
 pub fn parse_client_msg(text: &str) -> Option<ClientMsg> {
@@ -85,62 +93,66 @@ mod tests {
   use super::*;
 
   #[test]
-  fn parses_a_swipe() {
+  fn parses_a_want() {
     assert_eq!(
-      parse_client_msg("{\"type\":\"step\",\"delta\":-1}"),
-      Some(ClientMsg::Step { delta: -1 })
-    );
-  }
-
-  #[test]
-  fn parses_a_sync_request() {
-    assert_eq!(
-      parse_client_msg("{\"type\":\"sync\"}"),
-      Some(ClientMsg::Sync)
+      parse_client_msg("{\"type\":\"want\",\"index\":7}"),
+      Some(ClientMsg::Want { index: 7 })
     );
   }
 
   #[test]
   fn parses_a_hide() {
     assert_eq!(
-      parse_client_msg("{\"type\":\"hide\"}"),
-      Some(ClientMsg::Hide)
+      parse_client_msg("{\"type\":\"hide\",\"index\":2}"),
+      Some(ClientMsg::Hide { index: 2 })
     );
   }
 
   #[test]
   fn ignores_unknown_messages() {
-    assert_eq!(parse_client_msg("{\"type\":\"pause\"}"), None);
+    assert_eq!(parse_client_msg("{\"type\":\"step\"}"), None);
+    assert_eq!(parse_client_msg("{\"type\":\"sync\"}"), None);
     assert_eq!(parse_client_msg("not json"), None);
   }
 
   #[test]
-  fn state_carries_what_the_client_draws() {
-    let msg = state(SlideState {
-      index: 4,
+  fn welcome_carries_what_the_client_runs_on() {
+    let msg = welcome(Welcome {
       total: 40,
+      seed: 7,
       interval_ms: 10_000,
-      paused: true,
-      name: "trip/beach.jpg".to_string(),
-    });
-    let text = msg.to_text().unwrap().to_string();
-    assert!(text.contains("\"type\":\"state\""));
-    assert!(text.contains("\"index\":4"));
-    assert!(text.contains("\"total\":40"));
-    assert!(text.contains("\"paused\":true"));
-    assert!(text.contains("\"name\":\"trip/beach.jpg\""));
-  }
-
-  #[test]
-  fn welcome_is_its_own_tag() {
-    let msg = welcome(SlideState {
-      index: 0,
-      total: 1,
-      interval_ms: 1,
-      paused: false,
-      name: "a.jpg".to_string(),
+      pause_ms: 120_000,
     });
     let text = msg.to_text().unwrap().to_string();
     assert!(text.contains("\"type\":\"welcome\""));
+    assert!(text.contains("\"total\":40"));
+    assert!(text.contains("\"seed\":7"));
+    assert!(text.contains("\"interval_ms\":10000"));
+    assert!(text.contains("\"pause_ms\":120000"));
+  }
+
+  #[test]
+  fn a_photo_names_its_index() {
+    let msg = photo(9, "trip/beach.jpg");
+    let text = msg.to_text().unwrap().to_string();
+    assert!(text.contains("\"type\":\"photo\""));
+    assert!(text.contains("\"index\":9"));
+    assert!(text.contains("trip/beach.jpg"));
+  }
+
+  #[test]
+  fn a_removal_names_the_gap() {
+    let msg = removed(3);
+    let text = msg.to_text().unwrap().to_string();
+    assert!(text.contains("\"type\":\"removed\""));
+    assert!(text.contains("\"index\":3"));
+  }
+
+  #[test]
+  fn a_frame_puts_its_index_in_front() {
+    let msg = frame(300, &[1, 2, 3]);
+    let bytes = msg.into_data();
+    assert_eq!(&bytes[..HEADER], &[0x2c, 0x01, 0x00, 0x00]);
+    assert_eq!(&bytes[HEADER..], &[1, 2, 3]);
   }
 }

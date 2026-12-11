@@ -26,9 +26,6 @@ ExecStart=%h/photo-frame/target/release/photo-frame 0.0.0.0:8124
 # A relative PHOTO_HIDDEN is inside PHOTO_ROOT, where the hide button
 # moves photos. Dotfolders are never scanned, so .hidden stays hidden.
 #Environment=PHOTO_HIDDEN=.hidden
-#Environment=PHOTO_WIDTH=2048
-#Environment=PHOTO_HEIGHT=1536
-#Environment=PHOTO_QUALITY=92
 #Environment=PHOTO_INTERVAL=10
 #Environment=PHOTO_PAUSE=120
 #Environment=PHOTO_SEED=0

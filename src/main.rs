@@ -1,22 +1,23 @@
 #[macro_use]
 mod log;
 mod config;
-mod frame;
+mod gallery;
 mod library;
 mod protocol;
-mod slideshow;
 mod ws;
 
 use crate::config::Config;
+use crate::gallery::{Gallery, HEARTBEAT};
 use crate::library::{random_seed, Library};
-use crate::slideshow::slideshow_loop;
 use crate::ws::handle_connection;
-use futures_channel::mpsc::unbounded;
-use std::{fs, io};
+use std::{fs, io, sync::Arc};
 use tokio::net::TcpListener;
+use tokio::sync::Mutex;
+use tokio::time::{interval, MissedTickBehavior};
 
-/// One process serves both the page and the photo stream: browsers load
-/// `index.html` over plain HTTP, then open `/ws` for pixels.
+/// One process serves both the page and the photos: browsers load
+/// `index.html` over plain HTTP, then open `/ws` and ask for what they
+/// want to draw.
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> io::Result<()> {
   let cfg = Config::from_env();
@@ -36,16 +37,38 @@ async fn main() -> io::Result<()> {
     cfg.root.display()
   );
   println!(
-    "  {}x{} frames, {:?} per slide, {:?} pause after a swipe",
-    cfg.width, cfg.height, cfg.interval, cfg.pause
+    "  {:?} per slide, {:?} pause after a swipe",
+    cfg.interval, cfg.pause
   );
   println!("  hiding photos into {}", cfg.hidden.display());
   let listener = TcpListener::bind(&cfg.addr).await?;
   println!("photo frame on http://{}", cfg.addr);
-  let (cmd_tx, cmd_rx) = unbounded();
-  tokio::spawn(slideshow_loop(cmd_rx, cmd_tx.clone(), cfg, library));
+
+  // The gallery is shared by every connection and mutated by hide, so it
+  // sits behind a lock. Nothing is held across an await: the only slow
+  // work — reading a photo — happens on a blocking thread that was handed
+  // a path, not the gallery.
+  let gallery = Arc::new(Mutex::new(Gallery::new(
+    library,
+    cfg.hidden.clone(),
+    seed,
+    cfg.interval,
+    cfg.pause,
+  )));
+  {
+    let gallery = gallery.clone();
+    tokio::spawn(async move {
+      let mut ticker = interval(HEARTBEAT);
+      ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+      loop {
+        ticker.tick().await;
+        gallery.lock().await.heartbeat();
+      }
+    });
+  }
+
   while let Ok((stream, _)) = listener.accept().await {
-    tokio::spawn(handle_connection(stream, cmd_tx.clone()));
+    tokio::spawn(handle_connection(stream, gallery.clone()));
   }
   Ok(())
 }

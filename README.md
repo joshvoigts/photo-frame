@@ -1,6 +1,6 @@
 # photo-frame
 
-A slideshow photo viewer for a wall-mounted display. A Rust server reads photos from a drive, renders each one into raw pixels, and pushes the finished frame over a websocket. The browser only ever draws what it is sent into a canvas, so the display device never downloads, decodes or stores the photo library.
+A slideshow photo viewer for a wall-mounted display. A Rust server reads photos from a drive and hands them out; each browser keeps its own slideshow, asking for the photo it is showing and the ones it wants next. The display scales and draws what it is sent, so the server never touches a pixel.
 
 ## Run
 
@@ -15,11 +15,11 @@ Then open `http://<host>:8124/` on the display and put the browser fullscreen �
 | `PHOTO_ADDR` | `127.0.0.1:8124` | `host:port` to listen on; see below |
 | `PHOTO_ROOT` | `photos` | root of the photo tree; subfolders are walked recursively |
 | `PHOTO_HIDDEN` | `.hidden` inside `PHOTO_ROOT` | where the hide button moves photos; a relative value is inside the root |
-| `PHOTO_WIDTH` / `PHOTO_HEIGHT` | `1024` / `768` | size every photo is rendered at |
-| `PHOTO_QUALITY` | `92` | JPEG quality of the frame, 1-100 |
 | `PHOTO_INTERVAL` | `10` | seconds each photo stays up |
 | `PHOTO_PAUSE` | `120` | seconds the slideshow holds after a manual swipe |
 | `PHOTO_SEED` | drawn each run | salt for the display order; set it to pin the order |
+
+`PHOTO_INTERVAL` and `PHOTO_PAUSE` are the house defaults a display starts from; they ride on the welcome message and the page keeps its own copy from there.
 
 Bind `0.0.0.0:8124` to serve other devices on the network — on loopback only the machine itself can open the page. The address can be given two ways: as the first positional argument, or as `PHOTO_ADDR`. The argument wins when both are present.
 
@@ -63,47 +63,48 @@ Stick to a port at or above 1024. A user service runs as your ordinary account, 
 
 ## How it works
 
-**Photos render on the server.** The server decodes the photo, applies EXIF orientation, scales it to fit the frame, centres it on black, and encodes the result as a JPEG. What goes over the wire is the photo's index and then that JPEG, which the browser hands to an `Image` and blits with `drawImage` — the page never touches pixels itself. Raw pixels would be four bytes each, 3 MB a slide at 1024x768; the same frame as a JPEG is roughly 100-200 KB for a typical photo, which is why a retina display can afford `PHOTO_WIDTH=2048 PHOTO_HEIGHT=1536` too.
+**The server is a catalog.** It knows the order of the photos and where each file lives, and it answers one question: *send me the bytes at index N*. It decodes nothing, scales nothing and keeps no clock. What goes over the wire is the photo's index and then the file's own bytes, which the browser hands to an `Image` and blits with `drawImage`.
 
-**A photo that is already the frame is sent as it stands.** If a file is a JPEG at exactly the frame size with no EXIF rotation left in it, there is nothing to do: scaling it would be a copy, the letterbox would be empty, and re-encoding it would only lose detail. The server reads the header, sees the size already matches, and sends the file's bytes untouched — no decode, no encode, one read per slide. So the tree can be prepared ahead of time with any tool at `PHOTO_WIDTH` x `PHOTO_HEIGHT`, black bars baked in, and the server then does no image work at all. Prepared at any other size it renders as usual: the check is against the current frame size, so there is no cache to go stale when `PHOTO_WIDTH` changes.
+That split is what makes swiping feel instant. Rendering used to be the reason for a central task — one decode at a time, shared by every display — so a fast swiper queued up behind everyone else and hit a wall where photos stopped advancing. Serving a photo is a file read, so there is nothing left to serialize.
 
-**Why JPEG and not gzip.** The frame is photographic, so deflate finds almost nothing to remove — a few percent on raw pixels, and it would also need a decompressor the display may not have. JPEG drops the high-frequency detail the eye cannot see and gets 15-30x smaller, and the browser decodes it natively, off the main thread, on an image a twentieth of the size. The cost is a second lossy pass on an already-scaled frame, which at quality 92 is invisible at normal viewing distance.
+**Each display runs its own slideshow.** The page keeps its own place in the order, its own interval and its own cache, and moves itself on when its clock says so. Two displays on the wall can therefore be on different photos, and one being swiped does not drag the other along. The trade is that they no longer stay in step; if that is ever wanted back it is a broadcast, but nothing on the server tracks where anyone is, so it would mean adding that back.
 
 **The order is random once, then fixed.** Each photo's position comes from an FNV-1a hash of its path, salted by a seed, instead of a shuffle. The seed is drawn at startup and printed with the photo count, so every run of the server starts on a different photo; within a run the order never moves, so paging back and forth always lands on the photo that was showing, and a new photo only inserts itself where its hash lands — every other photo keeps its relative place. Set `PHOTO_SEED` to the printed seed to get that order back, or to any other number to reshuffle.
 
-**The next frame is ready before it is needed.** After every change the server renders the current photo, then the next, then the previous, one render at a time on a blocking thread. A rendered frame is cached, so the interval expiring is just a pointer move: the pixels are already on the client. The cache holds the photos either side of the current one.
+**The display scales the photo.** `drawPhoto()` fills the canvas black, then draws the photo at the largest size that fits, centred. Nothing is letterboxed on the way here, so a portrait shot fills a portrait screen instead of arriving with bars baked in at some other aspect ratio. The browser's own decoder does the scaling, off the main thread.
 
-**Swiping holds the slideshow.** A swipe sends `step`, which moves the index and sets a resume time two minutes out. Every further swipe pushes it out again. When it expires the server restarts the interval from zero, so the photo the viewer stopped on still gets its full time on screen. All timing derives from two instants — when the current photo went up, and when the pause ends — so there is no per-client state to keep in sync, and multiple displays stay on the same photo.
+The cost is that the file's size is now the transfer cost, and a decoded photo costs four bytes a pixel in memory. A 12MP original is a few megabytes on the wire and around 48MB decoded, which is why the photos are sized during ingestion rather than on the way out. Ask for more than a display can hold and it will be the browser that gives up.
 
-**Hiding moves a file, not a slide.** The faint × in the top-right corner asks before it does anything. Confirmed, the server renames the photo into `PHOTO_HIDDEN`, keeping its path relative to the root so `trip/IMG_0001.jpg` and `party/IMG_0001.jpg` stay apart, and numbering a name that is already there rather than overwriting it. The photo leaves the in-memory order, the slideshow carries on with the one after it, and every display drops its frame cache, because positions after the gap now name different files. Nothing is deleted: move the file back and restart to see it again. The default folder is a dotfolder inside the root precisely because the scan ignores dotfolders, so a hidden photo cannot walk back in; a custom folder inside the root is skipped by the scan too. Any display that can reach the port can hide a photo — the frame has no other security than the network it is on.
+**The next photos are ready before they are needed.** A display asks for the photo it is showing and the two after it, and re-asks whenever something is missing. A photo that will not decode is asked for once and then left alone, so a corrupt file cannot turn into a read every half second.
+
+**Swiping holds this display's slideshow.** A swipe moves the index and sets a hold two minutes out; every further swipe pushes it out again. When it expires the interval restarts from zero, so the photo the viewer stopped on still gets its full time on screen. All timing derives from two instants — when the current photo went up, and when the hold ends — read from a monotonic clock, so there is no countdown to drift and a wall-clock correction cannot stall the slideshow. A device that slept for an hour reads the clock once and lands where the clock says, rather than racing through six hundred slides one at a time.
+
+**Hiding moves a file, not a slide.** The faint × in the top-right corner asks before it does anything. Confirmed, the display names the photo it is looking at, the server renames it into `PHOTO_HIDDEN`, keeping its path relative to the root so `trip/IMG_0001.jpg` and `party/IMG_0001.jpg` stay apart, and numbering a name that is already there rather than overwriting it. Every display is told which index went, drops what it holds and asks again — positions after the gap now name different files, so nothing held can be trusted. Nothing is deleted: move the file back and restart to see it again. The default folder is a dotfolder inside the root precisely because the scan ignores dotfolders, so a hidden photo cannot walk back in; a custom folder inside the root is skipped by the scan too. Any display that can reach the port can hide a photo — the frame has no other security than the network it is on.
 
 **With `photo-collect`.** If the frame shows the `final/` folder that `photo-collect` writes, set `PHOTO_HIDDEN` (as an absolute path) to that tool's `exclude/` folder. `photo-collect` reconciles by file name across `final`, `review` and `exclude`, so a JPEG in `exclude/` is read as the human exclusion it already documents: the row becomes `excluded` while the model's `keep` decision stays on record, and an excluded row is never placed again. Left in the default `.hidden` inside `final/`, the move looks instead like a placed output that has gone missing, so the next `ingest` re-creates the photo in `final/` and `photo-collect check` exits non-zero — nothing is lost, but the hide does not stick. Don't hide while an `ingest` is already running: a run that has passed its audit can put the JPEG back.
 
-**Idle means idle.** With no display connected the slideshow holds its photo: no ticking, no decoding, no encoding, and the first frame is not even rendered until someone joins. A display that connects starts a fresh interval on the photo that was already showing, so it gets the full time rather than catching the tail of an interval that ran while nobody was there.
+**Idle means idle.** With no display connected nothing is read and nothing is sent. A display that connects starts its own interval from zero, so it gets the full time rather than catching the tail of one that ran while nobody was there.
 
-**Failures are skipped.** A photo that will not decode is logged and skipped rather than retried on every tick; if the current one is broken the slideshow moves past it.
+**A slideshow that stops goes blank.** The display asks for what it needs and notices when the answer never comes: half a minute without the photo on screen and the glass says `No answer…` rather than holding a photo that will never change. The clock keeps turning either way, so a server that comes back is picked up on the next slide. A socket that closes is handled separately — the page reconnects on its own and keeps its place, because the page never reloaded.
 
-**A slideshow that stops goes blank.** The display tells a live server from a dead one by the fact that it keeps talking: a state message arrives at least once every interval. If a whole interval plus ten minutes (`BLACKOUT` in `client/viewer.js`) pass without one — server gone, wifi down, slideshow task wedged — the screen goes blank instead of holding the last photo, because a photo that never changes looks exactly like a slideshow that is still running. Recovery is automatic: the reconnect loop never stops trying, and the first message back lifts the blank. The hold after a swipe is exempt, since that is the one time the server goes quiet on purpose and blanking it would hide the photo somebody asked to look at — which also means a server that dies mid-hold is not noticed until the hold would have ended.
+**The empty screen says why.** A grey word on black is the only diagnostic a wall display has, so each reason for having nothing to draw gets its own: `Connecting…` when no socket will open (check the network, and that the server is running), `No photos` when the library scanned empty (check `PHOTO_ROOT`), and `No answer…` when the socket stayed open but the photos stopped coming — that one is the server itself being stuck.
 
-**The empty screen says why.** A grey word on black is the only diagnostic a wall display has, so each reason for having nothing to draw gets its own: `Connecting…` when no socket will open (check the network, and that the server is running), `No photos` when the library scanned empty (check `PHOTO_ROOT`), and `No answer…` when the socket stayed open but nothing came through it — that one is the slideshow itself being stuck.
-
-**A key or a triple tap brings up the filename.** Press `I` with a keyboard attached, or triple-tap the photo on a touch-only display, and a plate in the bottom-left corner names the file on the glass — its path relative to `PHOTO_ROOT` — along with its position in the order and whether a swipe or a blackout is holding it. The same gesture puts it away, and the plate also takes itself down after a minute, so an accidental triple tap cannot leave it on the wall. Taps page nothing, so the triple tap costs no other interaction; the taps must land within 700ms of each other. The name rides on every `state` message, so it is the server's answer rather than the page's guess, and it is the quickest way to tell a photo that looks wrong from a photo that is the wrong one. The plate is real HTML rather than canvas text, so the name can be dragged across and copied with a mouse. The overlay is off by default, so the frame shows nothing but the photo.
+**A key or a triple tap brings up the filename.** Press `I` with a keyboard attached, or triple-tap the photo on a touch-only display, and a plate in the bottom-left corner names the file on the glass — its path relative to `PHOTO_ROOT` — along with its position in the order and whether a swipe or a stall is holding it. The same gesture puts it away, and the plate also takes itself down after a minute, so an accidental triple tap cannot leave it on the wall. Taps page nothing, so the triple tap costs no other interaction; the taps must land within 700ms of each other. The name rides beside each photo rather than inside it, so the frame stays a bare index and a JPEG. The plate is real HTML rather than canvas text, so the name can be dragged across and copied with a mouse. The overlay is off by default, so the frame shows nothing but the photo.
 
 ## Layout
 
 - `src/main.rs` — config, scan, bind, accept loop
 - `src/config.rs` — environment settings
 - `src/library.rs` — recursive scan and the hashed display order
-- `src/frame.rs` — decode, scale, letterbox, encode a frame
-- `src/protocol.rs` — wire messages and the internal command enum
-- `src/slideshow.rs` — the single shared slideshow clock
-- `src/ws.rs` — HTTP + websocket plumbing and static files
-- `client/` — the canvas page: black, then the photo, then `drawOverlays()` for anything else you want on top
+- `src/gallery.rs` — the catalog, the hide, and the sockets to tell
+- `src/protocol.rs` — wire messages
+- `src/ws.rs` — HTTP + websocket plumbing, static files, and answering a want
+- `client/` — the canvas page: its own clock, its own cache, black first and then the photo
 - `example/photo-frame.service` — example systemd user unit
 
 ## Notes
 
 - The tree is scanned once at startup; restart to pick up new photos.
 - Dotfiles and dotfolders are ignored (thumbnails, resource forks, sync metadata).
-- Supported: jpg, jpeg, png, webp, gif.
-- `PHOTO_QUALITY` only applies to photos the server has to encode. A JPEG already at the frame size is sent untouched, so prepare those at whatever quality you are happy to have on the wire.
+- Supported: jpg, jpeg, png, webp, gif — whatever the browser can decode, since the server no longer looks at the bytes.
+- Photos are sent as they are. Size and quality are decided during ingestion, not here.

@@ -1,22 +1,31 @@
-use crate::protocol::{parse_client_msg, ClientMsg, Command};
+use crate::gallery::Gallery;
+use crate::protocol::{self, parse_client_msg, ClientMsg};
 use futures_channel::mpsc::{unbounded, UnboundedSender};
 use futures_util::{future, pin_mut, StreamExt};
-use std::io;
-use tokio::fs;
+use std::{io, sync::Arc};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::sync::{Mutex, Semaphore};
+use tokio::{fs, task};
 use tokio_tungstenite::tungstenite::{
   handshake::derive_accept_key,
   protocol::{Message, Role},
 };
 use tokio_tungstenite::WebSocketStream;
 
+/// Photos one display may have in flight at once. A display asks for the
+/// photo it is showing and the two after it, so this is headroom rather
+/// than a ceiling anyone should reach; it is here so a client asking for
+/// the whole library queues in its own read loop instead of filling
+/// memory with megabytes nobody is going to draw.
+const IN_FLIGHT: usize = 4;
+
 /// Routes one accepted connection: serve static files or upgrade to
 /// WebSocket. Every connection says who asked for what, so a display that
 /// shows nothing can be told apart from a display that never reached us.
 pub async fn handle_connection(
   mut stream: TcpStream,
-  cmds: UnboundedSender<Command>,
+  gallery: Arc<Mutex<Gallery>>,
 ) {
   let peer = match stream.peer_addr() {
     Ok(addr) => addr.to_string(),
@@ -32,7 +41,7 @@ pub async fn handle_connection(
   match request_path(&head) {
     Some(path) if eq_bytes(path, b"/ws") => {
       println!("{peer} websocket open");
-      let _ = handle_ws(stream, &head[..], cmds).await;
+      let _ = handle_ws(stream, &head[..], gallery).await;
       println!("{peer} websocket closed");
     }
     Some(path) => {
@@ -63,7 +72,7 @@ async fn read_head(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
 async fn handle_ws(
   mut stream: TcpStream,
   head: &[u8],
-  cmds: UnboundedSender<Command>,
+  gallery: Arc<Mutex<Gallery>>,
 ) -> io::Result<()> {
   match header_value(head, b"Sec-WebSocket-Key") {
     None => {
@@ -90,47 +99,86 @@ async fn handle_ws(
   let ws =
     WebSocketStream::from_raw_socket(stream, Role::Server, None)
       .await;
-  client_loop(ws, cmds).await;
+  client_loop(ws, gallery).await;
   Ok(())
 }
 
 /// Runs the read/write loops for one connected display.
+///
+/// Everything a display asks for is answered from here: the server keeps
+/// no per-client state beyond the socket itself, so there is no slideshow
+/// task to route through and nothing to fall out of step.
 async fn client_loop(
   ws: WebSocketStream<TcpStream>,
-  cmds: UnboundedSender<Command>,
+  gallery: Arc<Mutex<Gallery>>,
 ) {
-  let (write, read) = ws.split();
+  let (write, mut read) = ws.split();
   let (tx, rx) = unbounded::<Message>();
+  let permits = Arc::new(Semaphore::new(IN_FLIGHT));
 
-  // Joining hands the slideshow our outbound channel; everything the
-  // client receives is written from here.
-  cmds.unbounded_send(Command::Join(tx.clone())).ok();
+  // Joining hands the gallery our outbound channel and sends the
+  // welcome; everything the client receives is written from here.
+  gallery.lock().await.join(tx.clone());
 
-  let inbound = read.for_each(|item| async {
-    match item {
-      Ok(msg) if msg.is_text() => {
-        match parse_client_msg(msg.to_text().unwrap_or_default()) {
-          Some(ClientMsg::Step { delta }) => {
-            cmds.unbounded_send(Command::Step(delta)).ok();
-          }
-          Some(ClientMsg::Sync) => {
-            cmds.unbounded_send(Command::Sync(tx.clone())).ok();
-          }
-          Some(ClientMsg::Hide) => {
-            cmds.unbounded_send(Command::Hide).ok();
-          }
-          None => {}
-        }
+  let inbound = async {
+    while let Some(item) = read.next().await {
+      let Ok(msg) = item else { break };
+      if !msg.is_text() {
+        continue;
       }
-      Ok(_) => {}
-      Err(_) => {}
+      match parse_client_msg(msg.to_text().unwrap_or_default()) {
+        Some(ClientMsg::Want { index }) => {
+          want(&tx, &gallery, &permits, index).await;
+        }
+        Some(ClientMsg::Hide { index }) => {
+          gallery.lock().await.hide(index);
+        }
+        None => {}
+      }
     }
-  });
+  };
 
   let outbound = rx.map(Ok).forward(write);
 
   pin_mut!(inbound, outbound);
   future::select(inbound, outbound).await;
+}
+
+/// Sends one photo: its name as a word, then its bytes as a frame.
+///
+/// Reading happens on a blocking thread, because a photo on a spinning
+/// disk or an SD card is not something to do inside the async loop. The
+/// index is carried through untouched, so a hide that lands while the
+/// read is in flight simply means the client drops a frame it no longer
+/// wants — it clears what it holds on every removal anyway.
+async fn want(
+  tx: &UnboundedSender<Message>,
+  gallery: &Arc<Mutex<Gallery>>,
+  permits: &Arc<Semaphore>,
+  index: u32,
+) {
+  let Some((path, name)) = gallery.lock().await.photo(index) else {
+    return;
+  };
+  // Taking the permit here rather than spawning and counting is what
+  // makes the bound real: a client asking for more than it can use waits
+  // in its own read loop, instead of queueing whole photos in memory.
+  let Ok(permit) = permits.clone().acquire_owned().await else {
+    return;
+  };
+  let _ = tx.unbounded_send(protocol::photo(index, &name));
+  let tx = tx.clone();
+  task::spawn_blocking(move || {
+    let _permit = permit;
+    match std::fs::read(&path) {
+      Ok(bytes) => {
+        let _ = tx.unbounded_send(protocol::frame(index, &bytes));
+      }
+      Err(err) => {
+        eprintln!("could not read {}: {err}", path.display())
+      }
+    }
+  });
 }
 
 async fn serve_static(

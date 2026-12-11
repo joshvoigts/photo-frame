@@ -14,12 +14,8 @@ pub struct Config {
   /// inside the photo root; the default is a dotfolder, which the scan
   /// skips, so hidden photos never come back.
   pub hidden: PathBuf,
-  /// Size every photo is rendered at, in pixels.
-  pub width: u32,
-  pub height: u32,
-  /// JPEG quality of the rendered frame, 1-100.
-  pub quality: u8,
-  /// How long a photo stays up before the slideshow moves on.
+  /// How long a photo stays up before the slideshow moves on. Sent to
+  /// every display on connect as its starting point.
   pub interval: Duration,
   /// How long a manual swipe keeps the slideshow paused.
   pub pause: Duration,
@@ -69,11 +65,6 @@ impl Config {
       addr,
       root,
       hidden,
-      // The frame size and quality are the whole transfer cost: one
-      // slide is a single JPEG of width x height pixels.
-      width: number("PHOTO_WIDTH", 1024).clamp(1, 4096) as u32,
-      height: number("PHOTO_HEIGHT", 768).clamp(1, 4096) as u32,
-      quality: number("PHOTO_QUALITY", 92).clamp(1, 100) as u8,
       interval: Duration::from_secs(
         number("PHOTO_INTERVAL", 10).max(1),
       ),
@@ -114,8 +105,6 @@ mod tests {
     // Inside the tree, so hidden photos travel with the drive, and a
     // dotfolder, so the scan never picks them up again.
     assert_eq!(cfg.hidden, PathBuf::from("photos/.hidden"));
-    assert_eq!((cfg.width, cfg.height), (1024, 768));
-    assert_eq!(cfg.quality, 92);
     assert_eq!(cfg.interval, Duration::from_secs(10));
     assert_eq!(cfg.pause, Duration::from_secs(120));
     // Unset, so each run picks its own order.
@@ -127,8 +116,6 @@ mod tests {
     let cfg = parse(&[
       ("PHOTO_ROOT", "/mnt/photos"),
       ("PHOTO_HIDDEN", "away"),
-      ("PHOTO_WIDTH", "800"),
-      ("PHOTO_QUALITY", "70"),
       ("PHOTO_INTERVAL", "3"),
       ("PHOTO_PAUSE", "30"),
       ("PHOTO_SEED", "42"),
@@ -139,8 +126,6 @@ mod tests {
       PathBuf::from("/mnt/photos/away"),
       "a relative hidden folder lives inside the tree"
     );
-    assert_eq!((cfg.width, cfg.height), (800, 768));
-    assert_eq!(cfg.quality, 70);
     assert_eq!(cfg.interval, Duration::from_secs(3));
     assert_eq!(cfg.pause, Duration::from_secs(30));
     assert_eq!(cfg.seed, Some(42));
@@ -148,17 +133,9 @@ mod tests {
 
   #[test]
   fn unusable_numbers_keep_defaults() {
-    let cfg =
-      parse(&[("PHOTO_WIDTH", "wide"), ("PHOTO_INTERVAL", "0")]);
-    assert_eq!(cfg.width, 1024);
+    let cfg = parse(&[("PHOTO_INTERVAL", "0")]);
     // A zero interval would spin the slideshow; one second is the floor.
     assert_eq!(cfg.interval, Duration::from_secs(1));
-  }
-
-  #[test]
-  fn quality_stays_encodable() {
-    assert_eq!(parse(&[("PHOTO_QUALITY", "0")]).quality, 1);
-    assert_eq!(parse(&[("PHOTO_QUALITY", "500")]).quality, 100);
   }
 
   /// A systemd unit names the executable and carries no command line, so

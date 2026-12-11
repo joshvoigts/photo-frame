@@ -66,10 +66,6 @@ impl Library {
     self.photos.len()
   }
 
-  pub fn is_empty(&self) -> bool {
-    self.photos.is_empty()
-  }
-
   /// Path of the photo at `index`, which the caller keeps in range.
   pub fn path(&self, index: usize) -> &Path {
     &self.photos[index]
