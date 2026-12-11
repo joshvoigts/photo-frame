@@ -30,11 +30,32 @@ var KEEP = 2;
 // costs four bytes a pixel.
 var AHEAD = 2;
 
-// Horizontal travel, in CSS pixels, that counts as a page.
-var SWIPE = 40;
+// How far a drag has to travel before it commits to being horizontal or
+// vertical. Small on purpose: the photo has to start following the finger
+// almost at once for the pull to read as the photo's own.
+var LOCK = 8;
+
+// How far across the glass a drag has to go before letting go hands the
+// photo over. A third of the way, which is roughly where a photo roll
+// decides it.
+var COMMIT = 1 / 3;
+
+// How fast the finger has to be moving, in CSS pixels per millisecond,
+// for a short fast flick to count as a page however little it travelled.
+var FLICK = 0.5;
+
+// How long the finger may sit still before it lifts for its speed to be
+// forgotten. A drag that stops and then lets go should spring back, not
+// flick on the strength of how it was moving a moment ago.
+var STILL = 80;
+
+// The gap between two photos while they move, as a fraction of the glass
+// rather than a fixed count of pixels, so the same hairline reads the
+// same on a phone and from across a room.
+var GAP = 0.02;
 
 // Vertical travel, in CSS pixels, that shows or hides the info plate.
-// Longer than SWIPE on purpose: paging is what this frame is for, so a
+// Longer than LOCK on purpose: paging is what this frame is for, so a
 // vertical drag has to be a deliberate one before it means anything.
 var SWIPE_V = 60;
 
@@ -71,6 +92,15 @@ function now() {
     : Date.now();
 }
 
+// The clock the animation reads. `requestAnimationFrame` is iOS 6 and
+// later; anything older gets a timer close enough to 60Hz to matter.
+function requestFrame(fn) {
+  if (window.requestAnimationFrame) window.requestAnimationFrame(fn);
+  else if (window.webkitRequestAnimationFrame) {
+    window.webkitRequestAnimationFrame(fn);
+  } else setTimeout(fn, 16);
+}
+
 // What the server told us, plus the place and the clock this display
 // keeps for itself. `changedAt` is when the current photo went up and
 // `pausedUntil` when a swipe's hold ends; the next advance is derived
@@ -97,6 +127,11 @@ var asked = {};
 // When the photo on screen went missing, 0 while it is there.
 var waitingSince = 0;
 var shown = -1; // index painted right now
+// A finger on the glass pulling the photo sideways, and the travel the
+// glass is heading into once that finger lifts. Both are null whenever
+// the slideshow is simply showing a photo, which is most of the time.
+var drag = null;
+var slide = null;
 var socket = null;
 var hideButton = document.querySelector('#hide');
 
@@ -152,27 +187,44 @@ function reveal() {
 }
 
 function drawPhoto() {
-  var frame = cache.get(shown);
-  if (!frame) {
-    // Black and silent says nothing about why; a word says plenty. Which
-    // word also splits the failure in two: a socket that will not open is
-    // a network or a dead server, a socket that stays open and says
-    // nothing is the server itself.
-    if (!loaded) hint('Connecting\u2026');
-    else if (view.total === 0) hint('No photos');
-    else if (stalled()) hint('No answer\u2026');
+  var off = offset();
+  if (off === 0) {
+    if (!cache.has(shown)) {
+      // Black and silent says nothing about why; a word says plenty. Which
+      // word also splits the failure in two: a socket that will not open is
+      // a network or a dead server, a socket that stays open and says
+      // nothing is the server itself.
+      if (!loaded) hint('Connecting\u2026');
+      else if (view.total === 0) hint('No photos');
+      else if (stalled()) hint('No answer\u2026');
+      return;
+    }
+    drawSlide(shown, 0);
     return;
   }
-  // One uniform scale, centred, over the black already laid down: the
-  // photo keeps its own shape and fills as much of the glass as it can.
-  // Nothing is letterboxed on the way here, which is why a portrait shot
-  // fills a portrait screen instead of arriving with bars baked in.
+  // Mid-swipe the glass holds two photos at once: the one being pulled,
+  // and the one coming in behind it across the gap. Which one comes in is
+  // simply which way the pull is going, so there is no separate notion of
+  // a "next" photo to keep track of.
+  var dir = off < 0 ? 1 : -1;
+  drawSlide(view.index, off);
+  drawSlide(neighbour(view.index, dir), off + dir * pitch());
+}
+
+// One photo, laid out centred and then pulled `dx` pixels sideways. One
+// uniform scale, over the black already laid down: the photo keeps its
+// own shape and fills as much of the glass as it can. Nothing is
+// letterboxed on the way here, which is why a portrait shot fills a
+// portrait screen instead of arriving with bars baked in.
+function drawSlide(index, dx) {
+  var frame = cache.get(index);
+  if (!frame) return;
   var frameWidth = frame.naturalWidth;
   var frameHeight = frame.naturalHeight;
   var scale = Math.min(W / frameWidth, H / frameHeight);
   var w = frameWidth * scale;
   var h = frameHeight * scale;
-  g.drawImage(frame, (W - w) / 2, (H - h) / 2, w, h);
+  g.drawImage(frame, (W - w) / 2 + dx, (H - h) / 2, w, h);
 }
 
 // Everything that is not the photo goes here, drawn over it: captions, a
@@ -241,11 +293,11 @@ function tick() {
     // The photo the viewer stopped on gets its full time from here.
     view.changedAt = t;
   }
-  if (view.total !== 0 && view.interval_ms !== 0) {
+  if (view.total !== 0 && view.interval_ms !== 0 && !drag && !slide) {
     var behind = Math.floor((t - view.changedAt) / view.interval_ms);
     if (behind > 0) {
-      view.index = (view.index + behind) % view.total;
       view.changedAt += behind * view.interval_ms;
+      advance(behind);
     }
   }
   var missing = !cache.has(view.index);
@@ -257,40 +309,150 @@ function tick() {
 
 // ---------------------------------------------------------------
 // Paging
+//
+// A photo is pulled rather than cut. While one moves the glass holds two
+// of them — the one leaving and the one arriving — both shifted by the
+// same offset, and that one number is the whole state: the finger's
+// travel while a finger is down, an eased travel while a photo is
+// landing, and zero in every moment between. Nothing counts frames and
+// nothing has to remember where the photo started from but the offset
+// itself.
 // ---------------------------------------------------------------
 
-// Wraps in both directions, so paging back from the first photo lands on
-// the last.
-function moveTo(delta) {
-  if (view.total === 0) return;
-  view.index =
-    ((view.index + delta) % view.total + view.total) % view.total;
-  view.changedAt = now();
+// The index `delta` places from `index`, wrapping in both directions, so
+// paging back from the first photo lands on the last.
+function neighbour(index, delta) {
+  var total = Math.max(1, view.total);
+  return ((index + delta) % total + total) % total;
 }
 
-// A swipe left pulls the next photo in, like a photo roll. It moves this
+// The distance a photo travels to hand the glass over: the width of the
+// glass plus the gap that shows between the two while they move.
+function pitch() {
+  return W + Math.max(8, Math.round(W * GAP));
+}
+
+// How far the photo on the glass is pulled from where it belongs.
+function offset() {
+  if (drag) return drag.axis === 'x' ? drag.dx : 0;
+  if (!slide) return 0;
+  var t = (now() - slide.at) / slide.ms;
+  if (t >= 1) return slide.to;
+  // Eased out: the travel leaves at the speed it arrived with and slows
+  // into place, which is what a photo roll does.
+  var k = 1 - t;
+  k = 1 - k * k * k;
+  return slide.from + (slide.to - slide.from) * k;
+}
+
+// Which way the glass is being pulled, 0 while it is settled. A drag says
+// so as soon as the finger moves and a settle keeps saying it until the
+// photo lands, which is all `prefetch` needs to know to ask for the photo
+// coming into the gap.
+function pulling() {
+  if (drag && drag.axis === 'x' && drag.dx !== 0) return drag.dx < 0 ? 1 : -1;
+  return slide ? slide.dir : 0;
+}
+
+// Sends the glass to `to`, starting from `from` at `v` pixels a
+// millisecond. `dir` is the photo that lands when the travel ends, or 0
+// for a pull that springs back to where it came from.
+function travel(dir, from, v) {
+  var to = -dir * pitch();
+  // A pull that never moved and never meant anything. Note this is not
+  // `from === to`: a drag carried all the way to the clamp is already
+  // sitting on `to`, and still has to land.
+  if (dir === 0 && from === 0) return;
+  var span = Math.abs(to - from);
+  slide = {
+    dir: dir,
+    from: from,
+    to: to,
+    at: now(),
+    // Long enough to read as movement and short enough not to feel stuck,
+    // and matched to the speed the finger left off, so a flick lands
+    // quickly and a slow drag lands gently.
+    ms: Math.max(150, Math.min(300, (3 * span) / Math.max(0.6, Math.abs(v)))),
+  };
+  run();
+}
+
+// The travel has ended. A photo that was handed over is now the one on
+// the glass, and its own interval starts from here.
+function land() {
+  var dir = slide.dir;
+  slide = null;
+  if (dir === 0) return;
+  view.index = neighbour(view.index, dir);
+  view.changedAt = now();
+  prefetch();
+}
+
+// The animation loop. It runs only while a photo is landing and stops the
+// moment it does, so an idle frame costs nothing but the half-second
+// tick.
+var running = false;
+
+function run() {
+  if (running) return;
+  running = true;
+  requestFrame(step);
+}
+
+function step() {
+  running = false;
+  if (slide && now() - slide.at >= slide.ms) land();
+  if (slide) run();
+  paint();
+}
+
+// Moves the slideshow on by `delta` photos. One travels; several — a
+// display that slept through its own intervals — jump, because animating
+// an hour of slides would be its own kind of broken.
+function advance(delta) {
+  if (Math.abs(delta) === 1) {
+    travel(delta, 0, 0);
+    return;
+  }
+  view.index = neighbour(view.index, delta);
+  prefetch();
+}
+
+// Paging by hand — a swipe that committed, an arrow key. It moves this
 // display only: whatever other glass is on the wall keeps its own place.
 function page(delta) {
-  moveTo(delta);
+  if (view.total === 0 || drag || slide) return;
+  advance(delta);
   view.pausedUntil = now() + view.pause_ms;
   // Ask at once rather than at the next tick, so the photo under the
-  // finger is the first thing on the wire, and paint at once too, so a
-  // swipe back onto a photo already held does not wait half a second.
+  // finger is the first thing on the wire.
   prefetch();
-  paint();
+}
+
+// The finger has left the glass. A pull past a third of the way across,
+// or a fast enough flick, hands the photo over; anything else springs
+// back to where it came from.
+function release(dx, vx) {
+  var dir = dx < 0 ? 1 : -1;
+  if (Math.abs(dx) < 1) dir = vx < 0 ? 1 : -1;
+  var over = Math.abs(dx) >= pitch() * COMMIT || Math.abs(vx) >= FLICK;
+  travel(over ? dir : 0, dx, vx);
+  if (over) view.pausedUntil = now() + view.pause_ms;
 }
 
 // ---------------------------------------------------------------
 // Photos
 // ---------------------------------------------------------------
 
-// Asks for the photo on screen and the ones after it. Anything already
+// Asks for the photo on screen, the ones after it, and the one coming
+// into the gap if the glass is being pulled that way. Anything already
 // held or already asked for is left alone, so this is cheap enough to
 // call on every tick.
 function prefetch() {
   if (view.total === 0) return;
-  for (var d = 0; d <= AHEAD; d++) {
-    var index = (view.index + d) % view.total;
+  var back = pulling() < 0 ? 1 : 0;
+  for (var d = -back; d <= AHEAD; d++) {
+    var index = neighbour(view.index, d);
     if (cache.has(index) || asked[index]) continue;
     // Only marked once it is actually on the wire: a want that never
     // left would otherwise sit in `asked` until the socket came back.
@@ -350,8 +512,10 @@ function onFrame(buffer) {
     delete asked[index];
     cache.set(index, photo);
     trim();
-    // Paint when the photo that just landed is the one on the glass.
-    if (cache.has(view.index)) paint();
+    // Paint when the photo that just landed is the one on the glass, or
+    // the one coming into the gap — which is the same test, since the
+    // gap only exists in the direction the glass is being pulled.
+    if (index === neighbour(view.index, pulling())) paint();
   };
   photo.onerror = function () {
     URL.revokeObjectURL(url);
@@ -407,6 +571,10 @@ function onWelcome(msg) {
   // The wait belongs to the order that just ended; whatever is asked
   // for next starts its own clock.
   waitingSince = 0;
+  // A travel in flight would land on a photo the new order does not put
+  // there, so the glass settles where it is instead.
+  drag = null;
+  slide = null;
   paint();
   prefetch();
 }
@@ -428,6 +596,10 @@ function onRemoved(index) {
   names.clear();
   asked = {};
   waitingSince = 0;
+  // Same reason as on a welcome: the positions have moved under the
+  // glass, so nothing half-finished can be trusted to land right.
+  drag = null;
+  slide = null;
   paint();
   prefetch();
 }
@@ -480,33 +652,91 @@ function send(msg) {
 // Gestures
 //
 // Paging is the activity this frame exists for, so the two gestures are
-// not weighted equally. A drag pages whenever the horizontal travel leads
-// and clears SWIPE. A vertical drag has to clear the longer SWIPE_V *and*
-// out-lead the horizontal by LEAD before it shows or hides the plate.
-// Between the two bars a drag does nothing rather than guessing, which is
-// the cheap way to be wrong about an ambiguous swipe.
+// not weighted equally. A drag locks to whichever axis leads first and
+// the horizontal one pulls the photo with the finger, live, so the glass
+// is already part-way through the move before the finger lifts. A
+// vertical drag has to out-lead the horizontal by LEAD before it shows or
+// hides the plate. Between the two bars a drag does nothing rather than
+// guessing, which is the cheap way to be wrong about an ambiguous swipe.
 // ---------------------------------------------------------------
-
-var touch = null;
 
 function onTouchStart(event) {
   if (event.touches.length !== 1) {
-    touch = null;
+    drag = null;
     return;
   }
+  // A finger landing mid-travel takes the photo out of the glass's hands:
+  // the travel is dropped rather than committed, so what the finger pulls
+  // is the photo that is actually on the glass.
+  slide = null;
   var first = event.touches[0];
-  touch = { x: first.clientX, y: first.clientY };
+  drag = {
+    x0: first.clientX,
+    y0: first.clientY,
+    dx: 0,
+    dy: 0,
+    // Settled once and then held, so a drag that starts level and turns
+    // does not change its mind halfway across the glass.
+    axis: null,
+    vx: 0,
+    lastX: first.clientX,
+    at: now(),
+  };
+}
+
+// `touch-action: none` is iOS 13 and later, so on the iPad 2 Safari still
+// owns the gesture: a drag that it reads as a pan ends the touch with
+// touchcancel instead of touchend, and the swipe never arrives. Claiming
+// touchmove here is what makes the drag ours on iOS 9 — and it is also
+// where the photo follows the finger, since a drag that is only read at
+// the end cannot pull anything.
+function onTouchMove(event) {
+  event.preventDefault();
+  if (!drag || event.touches.length !== 1) return;
+  var first = event.touches[0];
+  var x = first.clientX;
+  var y = first.clientY;
+  var t = now();
+  if (t > drag.at) {
+    // Smoothed, so one jittery sample does not decide a flick.
+    drag.vx = drag.vx * 0.6 + ((x - drag.lastX) / (t - drag.at)) * 0.4;
+  }
+  drag.lastX = x;
+  drag.at = t;
+  drag.dx = x - drag.x0;
+  drag.dy = y - drag.y0;
+  // No further than the photo it is pulling can travel: past a whole
+  // pitch there is nothing left to show.
+  var limit = pitch();
+  if (drag.dx > limit) drag.dx = limit;
+  else if (drag.dx < -limit) drag.dx = -limit;
+  if (drag.axis === null) {
+    if (Math.abs(drag.dx) >= LOCK && Math.abs(drag.dx) >= Math.abs(drag.dy)) {
+      drag.axis = 'x';
+    } else if (
+      Math.abs(drag.dy) >= LOCK &&
+      Math.abs(drag.dy) >= Math.abs(drag.dx) * LEAD
+    ) {
+      drag.axis = 'y';
+    }
+  }
+  paint();
 }
 
 function onTouchEnd(event) {
-  if (!touch) return;
-  var last = event.changedTouches[0];
-  var dx = last.clientX - touch.x;
-  var dy = last.clientY - touch.y;
-  touch = null;
+  if (!drag) return;
+  var dx = drag.dx;
+  var dy = drag.dy;
+  var vx = drag.vx;
+  var axis = drag.axis;
+  var at = drag.at;
+  drag = null;
   // Horizontal leads: a page, whatever else the finger did vertically.
-  if (Math.abs(dx) >= SWIPE && Math.abs(dx) >= Math.abs(dy)) {
-    page(dx < 0 ? 1 : -1);
+  if (axis === 'x') {
+    // A finger held still before it lifted has no speed to carry, however
+    // fast it was moving a moment ago.
+    if (now() - at > STILL) vx = 0;
+    release(dx, vx);
     return;
   }
   // Vertical has to lead by more than that and clear its own longer bar.
@@ -516,17 +746,18 @@ function onTouchEnd(event) {
   }
 }
 
-// `touch-action: none` is iOS 13 and later, so on the iPad 2 Safari still
-// owns the gesture: a drag that it reads as a pan ends the touch with
-// touchcancel instead of touchend, and the swipe never arrives. Claiming
-// touchmove here is what makes the drag ours on iOS 9.
-function onTouchMove(event) {
-  event.preventDefault();
-}
-
 function onTouchCancel() {
-  // The browser took the gesture, so there is no swipe to read.
-  touch = null;
+  // The browser took the gesture, so there is no swipe to read. A photo
+  // already pulled goes back where it came from rather than being left
+  // half off the glass.
+  if (!drag || drag.axis !== 'x') {
+    drag = null;
+    return;
+  }
+  var dx = drag.dx;
+  var vx = drag.vx;
+  drag = null;
+  travel(0, dx, vx);
 }
 
 function onKeyDown(event) {
@@ -547,12 +778,13 @@ function onKeyDown(event) {
 // on a wall display should never move a file. This display names the
 // photo it is looking at, and every display is told about the gap.
 //
-// It also refuses while the glass and the slideshow disagree. `shown` can
-// lag `view.index` after a reconnect or a photo that has not arrived; in
-// that case the photo you can see is not the one being asked about, so
-// there is no honest answer to "hide this one".
+// It also refuses while the glass is moving or the slideshow and the
+// glass disagree. `shown` can lag `view.index` after a reconnect or a
+// photo that has not arrived, and a pull in flight has not decided which
+// photo it is about; in either case the photo you can see is not the one
+// being asked about, so there is no honest answer to "hide this one".
 function settled() {
-  return shown === view.index && cache.has(shown);
+  return !drag && !slide && shown === view.index && cache.has(shown);
 }
 
 function onHideClick() {
@@ -591,5 +823,7 @@ resize();
 connect();
 // The slideshow lives here now: this is the only timer, and it is what
 // moves the photo, puts it on the glass, trims the cache, expires the
-// plate and notices a server that has stopped answering.
+// plate and notices a server that has stopped answering. A photo
+// travelling gets its own frames from `requestAnimationFrame` instead,
+// and stops asking for them the moment it lands.
 setInterval(tick, TICK);
