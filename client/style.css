@@ -56,9 +56,9 @@ body {
   opacity: 1;
 }
 
-/* The debug plate, toggled with D. HTML rather than canvas so its text
+/* The info plate, toggled with I. HTML rather than canvas so its text
    can be selected and copied off the wall. */
-#debug {
+#info {
   position: fixed;
   left: 8px;
   bottom: 8px;

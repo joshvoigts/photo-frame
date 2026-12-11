@@ -16,7 +16,7 @@ pub struct SlideState {
   /// True while a manual swipe holds the slideshow.
   pub paused: bool,
   /// Path of the current photo relative to the photo root, for the
-  /// on-screen debug overlay. Empty when the library holds nothing.
+  /// on-screen info plate. Empty when the library holds nothing.
   pub name: String,
 }
 

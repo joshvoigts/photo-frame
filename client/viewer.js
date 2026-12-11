@@ -52,9 +52,9 @@ var BLACKOUT = 10 * 60 * 1000;
 // flips, so this can be frequent without waking the canvas.
 var WATCH = 5 * 1000;
 
-// How long the debug plate stays up once it is switched on, so a stray
+// How long the info plate stays up once it is switched on, so a stray
 // triple tap cannot leave it on the wall for days.
-var DEBUG_FOR = 60 * 1000;
+var INFO_FOR = 60 * 1000;
 
 // Frame header: the photo's index, little endian.
 var HEADER = 4;
@@ -67,8 +67,8 @@ var view = {
   name: '',
 };
 var loaded = false; // true once the server has said what it has
-var debugUntil = 0; // when the plate takes itself down, 0 while it is off
-var debugBox = document.querySelector('#debug');
+var infoUntil = 0; // when the plate takes itself down, 0 while it is off
+var infoBox = document.querySelector('#info');
 var cache = new Map(); // photo index -> decoded frame
 var BLANK = -1; // the value of shown while the screen is blank on purpose
 var shown = BLANK; // index painted right now
@@ -107,7 +107,7 @@ function paint() {
   g.fillRect(0, 0, W, H);
   drawPhoto();
   drawOverlays();
-  renderDebug();
+  renderInfo();
 }
 
 // True while the server has stopped talking. One case is quiet on purpose:
@@ -128,11 +128,11 @@ function blackout() {
 // one that reads the clock, and keeps the rule "the screen is blank exactly
 // while blackout() holds" true between messages.
 function watch() {
-  // The debug plate expires on the same clock tick, so an accidental
+  // The info plate expires on the same clock tick, so an accidental
   // activation cleans itself up without a timer of its own.
-  if (debugUntil !== 0 && Date.now() >= debugUntil) {
-    debugUntil = 0;
-    renderDebug();
+  if (infoUntil !== 0 && Date.now() >= infoUntil) {
+    infoUntil = 0;
+    renderInfo();
   }
   var quiet = blackout();
   if (quiet === (shown === BLANK)) return;
@@ -171,13 +171,13 @@ function drawPhoto() {
 // to be selectable belongs in the HTML overlay instead, not the canvas.
 function drawOverlays() {}
 
-// The debug plate: the photo's file name and where the slideshow thinks
+// The info plate: the photo's file name and where the slideshow thinks
 // it is. It is a real element rather than canvas text so the name can be
 // dragged out with a mouse. Only the words that changed are rewritten,
 // since replacing the text would drop whatever is selected.
-function renderDebug() {
-  debugBox.hidden = debugUntil === 0;
-  if (debugUntil === 0) return;
+function renderInfo() {
+  infoBox.hidden = infoUntil === 0;
+  if (infoUntil === 0) return;
   var lines = [
     view.name || '(no photo)',
     (view.index + 1) + ' of ' + view.total +
@@ -187,14 +187,14 @@ function renderDebug() {
   ];
   if (blackout()) lines.push('no answer from the server');
   var text = lines.join('\n');
-  if (debugBox.textContent !== text) debugBox.textContent = text;
+  if (infoBox.textContent !== text) infoBox.textContent = text;
 }
 
 // The plate is not a mode anyone should be stuck in: a stray triple tap
 // puts it up, and `watch` takes it down again once its minute is up.
-function toggleDebug() {
-  debugUntil = debugUntil ? 0 : Date.now() + DEBUG_FOR;
-  renderDebug();
+function toggleInfo() {
+  infoUntil = infoUntil ? 0 : Date.now() + INFO_FOR;
+  renderInfo();
 }
 
 function hint(text) {
@@ -277,7 +277,7 @@ function onState(state) {
   } else {
     scheduleSync();
   }
-  renderDebug();
+  renderInfo();
 }
 
 // The server normally pushes the current frame unprompted. If it never
@@ -354,7 +354,7 @@ function onTouchStart(event) {
 }
 
 // A tap pages nothing, so it is free to be a gesture of its own: three in
-// quick succession toggle the debug plate, the touch answer to the D key.
+// quick succession toggle the info plate, the touch answer to the I key.
 // The window is short enough that three separate taps on a photo do not
 // trip it, and long enough for a slow triple tap.
 function tap() {
@@ -363,7 +363,7 @@ function tap() {
   lastTap = now;
   if (taps < 3) return;
   taps = 0;
-  toggleDebug();
+  toggleInfo();
 }
 
 function onTouchEnd(event) {
@@ -402,10 +402,10 @@ function onTouchCancel() {
 function onKeyDown(event) {
   if (event.key === 'ArrowRight') page(1);
   else if (event.key === 'ArrowLeft') page(-1);
-  else if (event.key === 'd' || event.key === 'D') {
-    // The keyboard half of the debug toggle; a touch display triple-taps
+  else if (event.key === 'i' || event.key === 'I') {
+    // The keyboard half of the info toggle; a touch display triple-taps
     // instead (see tap()).
-    toggleDebug();
+    toggleInfo();
   }
 }
 
