@@ -370,8 +370,20 @@ function onKeyDown(event) {
 // Hiding changes the photo library itself, so it asks first: a stray tap
 // on a wall display should never move a file. The server does the moving
 // and replies with a new state, which shifts every later photo.
+//
+// It also refuses while the glass and the state disagree. `shown` can lag
+// `view.index` after a reconnect or a dropped frame, and a hide leaves the
+// old pixels under the same index until the next frame arrives; in both
+// cases the photo you can see is not the one the server calls current, so
+// there is no honest answer to "hide this one".
+function settled() {
+  return (
+    shown !== BLANK && shown === view.index && cache.has(shown)
+  );
+}
+
 function onHideClick() {
-  if (view.total === 0) return;
+  if (!settled()) return;
   if (!window.confirm('Hide ' + (view.name || 'this photo') + '?')) {
     return;
   }
