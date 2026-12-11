@@ -119,6 +119,10 @@ var infoUntil = 0; // when the plate takes itself down, 0 while it is off
 var infoBox = document.querySelector('#info');
 var cache = new Map(); // photo index -> decoded photo
 var names = new Map(); // photo index -> file name
+// Photo index -> the EXIF lines read off its bytes. Held beside `names`
+// and cleared with it: both are a few strings per photo, and both are
+// only ever read for the photo on the glass.
+var metas = new Map();
 // Indices asked for and not yet answered. An entry is dropped when the
 // photo arrives, so this stays small; one that will not decode is left
 // here instead, which is what stops a broken file being read off the
@@ -233,10 +237,11 @@ function drawSlide(index, dx) {
 // to be selectable belongs in the HTML overlay instead, not the canvas.
 function drawOverlays() {}
 
-// The info plate: the photo's file name and where this display thinks it
-// is. It is a real element rather than canvas text so the name can be
-// dragged out with a mouse. Only the words that changed are rewritten,
-// since replacing the text would drop whatever is selected.
+// The info plate: the photo's file name, where this display thinks it
+// is, and whatever the file itself says about how it was taken. It is a
+// real element rather than canvas text so the name can be dragged out
+// with a mouse. Only the words that changed are rewritten, since
+// replacing the text would drop whatever is selected.
 function renderInfo() {
   infoBox.hidden = infoUntil === 0;
   if (infoUntil === 0) return;
@@ -248,8 +253,23 @@ function renderInfo() {
         : ' \u2022 ' + Math.round(view.interval_ms / 1000) + 's'),
   ];
   if (stalled()) lines.push('no answer from the server');
+  var meta = metas.get(view.index);
+  if (meta) {
+    // A blank line, so the plate reads as a name and then a list.
+    lines.push('');
+    for (var i = 0; i < meta.length; i++) {
+      lines.push(padTo(meta[i].label) + meta[i].value);
+    }
+  }
   var text = lines.join('\n');
   if (infoBox.textContent !== text) infoBox.textContent = text;
+}
+
+// Labels lined up in a column, which a monospace plate is for.
+function padTo(label) {
+  var text = label + ':';
+  while (text.length < 15) text += ' ';
+  return text;
 }
 
 // The plate is not a mode anyone should be stuck in: a swipe puts it up,
@@ -469,6 +489,22 @@ function onPhoto(index, name) {
   if (index === view.index) renderInfo();
 }
 
+// What the file says about itself, read out of the bytes that just
+// arrived. The server sends a photo untouched and looks at none of it,
+// so the display already holds every EXIF block it will ever see; this
+// is the same Uint8Array the decoder is handed, read once on the way
+// past. `readExif` cannot throw — a photo with no EXIF, or one whose
+// block is malformed, simply contributes no lines — because an exception
+// here would reach the page's error handler and paint red over a photo
+// that arrived fine.
+function readMeta(index, bytes) {
+  if (typeof readExif !== 'function') return;
+  var lines = readExif(bytes);
+  if (!lines.length) return;
+  metas.set(index, lines);
+  if (index === view.index) renderInfo();
+}
+
 // The type of the bytes a photo arrived as. The server forwards the file
 // untouched, so this is whichever of the four the library holds, and
 // naming it is worth the few lines: a blob that claims to be a JPEG and
@@ -501,6 +537,7 @@ function onFrame(buffer) {
   // part older Safari takes without argument; a bare ArrayBuffer is not
   // always one.
   var bytes = new Uint8Array(buffer.slice(HEADER));
+  readMeta(index, bytes);
   var blob = new Blob([bytes], { type: mime(bytes) });
   var url = URL.createObjectURL(blob);
   var photo = new Image();
@@ -556,6 +593,7 @@ function onWelcome(msg) {
   if (msg.seed !== view.seed || msg.total !== view.total) {
     cache.clear();
     names.clear();
+    metas.clear();
     if (view.index >= msg.total) view.index = 0;
   }
   view.total = msg.total;
@@ -594,6 +632,7 @@ function onRemoved(index) {
   if (view.index >= view.total) view.index = 0;
   cache.clear();
   names.clear();
+  metas.clear();
   asked = {};
   waitingSince = 0;
   // Same reason as on a welcome: the positions have moved under the

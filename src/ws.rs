@@ -48,8 +48,38 @@ pub async fn handle_connection(
       println!("{peer} {}", String::from_utf8_lossy(path));
       let _ = serve_static(&mut stream, path).await;
     }
-    None => println!("{peer} unreadable request"),
+    None => {
+      println!("{peer} unreadable request: {}", first_bytes(&head));
+    }
   }
+}
+
+/// The first bytes of a request that was not one, so a wrong protocol
+/// and a probe can be told apart from a client that simply broke.
+///
+/// `request_path` wants a space in the request line, and finds none in
+/// anything that is not HTTP at all. Sixteen bytes is enough to name
+/// what arrived — a TLS handshake starts `16 03`, which is what an
+/// `https://` aimed at this plain HTTP port looks like from here — and
+/// keeps the journal to one line. An empty head means the connection
+/// was opened and dropped without sending anything, which is what a
+/// port scan looks like.
+fn first_bytes(head: &[u8]) -> String {
+  if head.is_empty() {
+    return "nothing sent".to_string();
+  }
+  let shown = head.len().min(16);
+  let mut out = String::with_capacity(shown * 3);
+  for (i, byte) in head[..shown].iter().enumerate() {
+    if i > 0 {
+      out.push(' ');
+    }
+    out.push_str(&format!("{byte:02x}"));
+  }
+  if head.len() > shown {
+    out.push_str("...");
+  }
+  out
 }
 
 /// Reads the HTTP request head (up to `\r\n\r\n`), truncated at 8 KiB.
@@ -190,6 +220,7 @@ async fn serve_static(
       ("text/html; charset=utf-8", "client/index.html")
     }
     b"/style.css" => ("text/css", "client/style.css"),
+    b"/exif.js" => ("application/javascript", "client/exif.js"),
     b"/viewer.js" => ("application/javascript", "client/viewer.js"),
     _ => return serve_404(stream).await,
   };
@@ -371,5 +402,16 @@ mod tests {
   #[test]
   fn finds_head_terminator() {
     assert_eq!(find_head_end(STATIC_REQ), Some(STATIC_REQ.len()));
+  }
+
+  #[test]
+  fn names_the_bytes_of_a_request_that_was_not_one() {
+    assert_eq!(first_bytes(b""), "nothing sent");
+    // A TLS handshake, which is what https:// looks like here.
+    assert_eq!(first_bytes(&[0x16, 0x03, 0x01, 0x02]), "16 03 01 02");
+    // Truncated at sixteen bytes: two hex digits and a space each, less
+    // the last space, plus the ellipsis.
+    let long = [0x41u8; 40];
+    assert_eq!(first_bytes(&long).len(), 16 * 3 - 1 + 3);
   }
 }
