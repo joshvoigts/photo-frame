@@ -13,12 +13,20 @@ use tokio_tungstenite::tungstenite::{
 };
 use tokio_tungstenite::WebSocketStream;
 
-/// Photos one display may have in flight at once. A display asks for the
-/// photo it is showing and the two after it, so this is headroom rather
-/// than a ceiling anyone should reach; it is here so a client asking for
-/// the whole library queues in its own read loop instead of filling
-/// memory with megabytes nobody is going to draw.
-const IN_FLIGHT: usize = 4;
+/// Photos one display may have in flight at once.
+///
+/// A display asks for a window around the photo it is showing — one
+/// behind it, itself, and three after it, which is five — and asks for
+/// the whole window at once when it lands on a new photo. The read loop
+/// awaits a permit before it will read the next message, so a ceiling
+/// below the window serialises its tail: the last want sits waiting for
+/// one of the first four to finish reading before its own disk read even
+/// starts. Six is the window plus room for a hide landing mid-window.
+///
+/// It is still a ceiling rather than an unbounded queue, so a client
+/// asking for the whole library queues in its own read loop instead of
+/// filling memory with megabytes nobody is going to draw.
+const IN_FLIGHT: usize = 6;
 
 /// Routes one accepted connection: serve static files or upgrade to
 /// WebSocket. Every connection says who asked for what, so a display that
@@ -273,7 +281,14 @@ fn request_path(head: &[u8]) -> Option<&[u8]> {
   {
     b += 1;
   }
-  Some(&head[a + 1..b])
+  let path = &head[a + 1..b];
+  // A query string or fragment is not part of the path. `/viewer.js?v=2`
+  // is the same file, and answering it with a 404 is a blank page that
+  // looks exactly like a server that never answered.
+  match path.iter().position(|&c| c == b'?' || c == b'#') {
+    Some(cut) => Some(&path[..cut]),
+    None => Some(path),
+  }
 }
 
 fn find_head_end(head: &[u8]) -> Option<usize> {
@@ -384,6 +399,14 @@ mod tests {
   #[test]
   fn parses_static_request_path() {
     assert_eq!(request_path(STATIC_REQ), Some(&b"/viewer.js"[..]));
+  }
+
+  const QUERY_REQ: &[u8] =
+    b"GET /viewer.js?v=2 HTTP/1.1\r\nHost: localhost:8124\r\n\r\n";
+
+  #[test]
+  fn a_query_string_is_not_part_of_the_path() {
+    assert_eq!(request_path(QUERY_REQ), Some(&b"/viewer.js"[..]));
   }
 
   #[test]

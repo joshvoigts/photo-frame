@@ -20,15 +20,39 @@ var canvas = document.querySelector('#photo');
 var g = canvas.getContext('2d', { alpha: false });
 var DPR = window.devicePixelRatio || 1;
 
-// Photos held in memory around the current one. Two either side: the
-// next few are already asked for, and the ones just paged past are still
-// here, so a swipe back paints from memory instead of asking again.
-var KEEP = 2;
+// Photos held in memory around the current one. Three either side, which
+// has to be at least as wide as AHEAD below: `trim` runs the moment a
+// photo arrives and drops anything further than this from the index on
+// the glass, so a cache narrower than the window would throw away the
+// photo it had just gone to the trouble of asking for.
+var KEEP = 3;
 
-// How far ahead to ask for photos, in slides. Asking further would fill
-// the cache with bitmaps nothing has looked at yet, and a decoded photo
-// costs four bytes a pixel.
-var AHEAD = 2;
+// How far ahead to ask for photos, in slides.
+//
+// This is the whole margin between a swipe that is ready and a swipe that
+// waits. A photo is asked for when the window first reaches it, so at two
+// the photo two slides ahead is not on the wire until the glass is one
+// slide away from it — and a want costs a disk read, a transfer, a decode
+// and a scale, which is most of a swipe cycle on its own. Swipe twice in
+// a row without pausing and the second one arrives to find its photo
+// still coming.
+//
+// Three gives the photo you are about to pull two swipe cycles instead of
+// one. It costs one more bitmap held, and a bitmap held here is the size
+// of the glass rather than the size of the photo.
+var AHEAD = 3;
+
+// How far back to ask for photos, in slides. One, because that is the
+// photo a swipe back pulls in — and it has to be asked for *before* the
+// swipe, not when it starts. A want that leaves with the finger spends
+// its first few hundred milliseconds on a wire and a decode with the gap
+// already open and black behind the photo being pulled.
+//
+// Both neighbours are wanted whichever way the glass happens to be
+// pointing: by the time a drag has locked to an axis there is no time
+// left to fetch anything, and a display that only asks for the photo it
+// is about to be pulled towards is a display that always waits for it.
+var BEHIND = 1;
 
 // How far a drag has to travel before it commits to being horizontal or
 // vertical. Small on purpose: the photo has to start following the finger
@@ -117,7 +141,7 @@ var view = {
 var loaded = false; // true once the server has said what it has
 var infoUntil = 0; // when the plate takes itself down, 0 while it is off
 var infoBox = document.querySelector('#info');
-var cache = new Map(); // photo index -> decoded photo
+var cache = new Map(); // photo index -> bitmap scaled for this glass
 var names = new Map(); // photo index -> file name
 // Photo index -> the EXIF lines read off its bytes. Held beside `names`
 // and cleared with it: both are a few strings per photo, and both are
@@ -161,7 +185,7 @@ function resize() {
   }
   // Setting the size resets the transform, so reapply it every time.
   g.setTransform(DPR, 0, 0, DPR, 0, 0);
-  paint();
+  requestPaint();
 }
 
 function paint() {
@@ -215,26 +239,93 @@ function drawPhoto() {
   drawSlide(neighbour(view.index, dir), off + dir * pitch());
 }
 
+// A photo, scaled once for the glass it will be shown on.
+//
+// The bytes arrive as an `Image`, and that is not what a swipe wants to
+// blit. Scaling here, at the moment the bytes land, takes two costs off
+// the move.
+//
+// The first is the photo's first draw. A full-resolution source has to be
+// decoded and resampled on the main thread the first time anything draws
+// it, and a swipe is the first time it is drawn — so the pause lands just
+// before the new photo comes into view, which is the one moment a swipe
+// cannot spare. Scaling alone does not buy this, though: see the flush
+// below, because a scale that is only queued buys nothing at all.
+//
+// The second is every draw after. A swipe blits two photos on each of its
+// frames, and a full-resolution source means two resamples of megapixels
+// apiece, sixty times a second. A canvas the size of the glass turns each
+// of those into a copy.
+//
+// It is also far less to hold. A decoded photo costs four bytes a pixel
+// at the size it arrived; this costs four bytes a pixel at the size it is
+// shown, which on a wall display is a fraction of it.
+function scaleFor(photo) {
+  var nw = photo.naturalWidth;
+  var nh = photo.naturalHeight;
+  var scale = Math.min(W / nw, H / nh);
+  // Device pixels rather than CSS pixels, so the blit during a swipe
+  // lands one to one and the browser resamples nothing at all.
+  var w = Math.max(1, Math.round(nw * scale * DPR));
+  var h = Math.max(1, Math.round(nh * scale * DPR));
+  var out = document.createElement('canvas');
+  out.width = w;
+  out.height = h;
+  var og = out.getContext('2d');
+  og.drawImage(photo, 0, 0, w, h);
+  // Make the scale happen here, rather than at the first draw.
+  //
+  // `drawImage` into a canvas that is not on screen is queued, not done.
+  // The decode of `photo` and the resample down to the glass are both
+  // still outstanding when this returns, and they are paid by whichever
+  // paint first draws the result — which on this glass is a hundred and
+  // sixty to two hundred milliseconds, and which is the worst moment
+  // available: a swipe's first frame, finger already down, the neighbour
+  // half way across the gap.
+  //
+  // Reading one pixel back is the flush. It costs a pixel and moves that
+  // cost onto the arrival, where the glass is at rest and nothing is
+  // waiting for it.
+  try {
+    og.getImageData(0, 0, 1, 1);
+  } catch (e) {
+    // A canvas the browser refuses to read is still one it will draw. All
+    // that is lost is the head start.
+  }
+  return out;
+}
+
 // One photo, laid out centred and then pulled `dx` pixels sideways. One
 // uniform scale, over the black already laid down: the photo keeps its
 // own shape and fills as much of the glass as it can. Nothing is
 // letterboxed on the way here, which is why a portrait shot fills a
 // portrait screen instead of arriving with bars baked in.
+//
+// What is held is already the size the glass wants, so this scale comes
+// out at one over DPR and the blit lands one to one with nothing for the
+// browser to resample. A glass resized since the photo was scaled simply
+// resamples what it holds — cheap, because what it holds is display-sized
+// rather than the photo that arrived.
 function drawSlide(index, dx) {
   var frame = cache.get(index);
   if (!frame) return;
-  var frameWidth = frame.naturalWidth;
-  var frameHeight = frame.naturalHeight;
-  var scale = Math.min(W / frameWidth, H / frameHeight);
-  var w = frameWidth * scale;
-  var h = frameHeight * scale;
-  g.drawImage(frame, (W - w) / 2 + dx, (H - h) / 2, w, h);
+  var scale = Math.min(W / frame.width, H / frame.height);
+  var w = frame.width * scale;
+  var h = frame.height * scale;
+  // Snapped to whole device pixels. A blit that lands on the pixel grid is
+  // a copy; one that lands between pixels is resampled, every pixel of it.
+  // On a DPR 1 glass the rounding is a no-op; on a phone it is the
+  // difference between a copy and a resample.
+  var x = Math.round(((W - w) / 2 + dx) * DPR) / DPR;
+  var y = Math.round(((H - h) / 2) * DPR) / DPR;
+  g.drawImage(frame, x, y, w, h);
 }
 
 // Everything that is not the photo goes here, drawn over it: captions, a
 // clock, a border, a fade. It runs on every repaint, so keep it cheap;
-// anything animated can call paint() from its own loop. Text that wants
-// to be selectable belongs in the HTML overlay instead, not the canvas.
+// anything animated asks for a frame from `requestPaint` and is redrawn
+// here. Text that wants to be selectable belongs in the HTML overlay
+// instead, not the canvas.
 function drawOverlays() {}
 
 // The info plate: the photo's file name, where this display thinks it
@@ -243,8 +334,11 @@ function drawOverlays() {}
 // with a mouse. Only the words that changed are rewritten, since
 // replacing the text would drop whatever is selected.
 function renderInfo() {
-  infoBox.hidden = infoUntil === 0;
-  if (infoUntil === 0) return;
+  var hidden = infoUntil === 0;
+  // Only written when it changes. This runs on every repaint, and setting
+  // the attribute would invalidate style in the middle of a drag.
+  if (infoBox.hidden !== hidden) infoBox.hidden = hidden;
+  if (hidden) return;
   var lines = [
     names.get(view.index) || '(no photo)',
     (view.index + 1) + ' of ' + view.total +
@@ -324,7 +418,7 @@ function tick() {
   if (missing && waitingSince === 0) waitingSince = t;
   else if (!missing && waitingSince !== 0) waitingSince = 0;
   prefetch();
-  paint();
+  requestPaint();
 }
 
 // ---------------------------------------------------------------
@@ -372,8 +466,9 @@ function offset() {
 
 // Which way the glass is being pulled, 0 while it is settled. A drag says
 // so as soon as the finger moves and a settle keeps saying it until the
-// photo lands, which is all `prefetch` needs to know to ask for the photo
-// coming into the gap.
+// photo lands. Only the repaint on a photo's arrival needs it: the window
+// `prefetch` asks for no longer moves with the glass, so both neighbours
+// are held whatever way it points.
 function pulling() {
   if (drag && drag.axis === 'x' && drag.dx !== 0) return drag.dx < 0 ? 1 : -1;
   return slide ? slide.dir : 0;
@@ -400,7 +495,7 @@ function travel(dir, from, v) {
     // quickly and a slow drag lands gently.
     ms: Math.max(150, Math.min(300, (3 * span) / Math.max(0.6, Math.abs(v)))),
   };
-  run();
+  requestPaint();
 }
 
 // The travel has ended. A photo that was handed over is now the one on
@@ -414,22 +509,30 @@ function land() {
   prefetch();
 }
 
-// The animation loop. It runs only while a photo is landing and stops the
-// moment it does, so an idle frame costs nothing but the half-second
-// tick.
-var running = false;
+// The animation loop, and the only thing that paints. Nothing draws
+// directly: every caller asks for a frame and `step` does the drawing, so
+// a burst of touch events collapses into one repaint and the canvas is
+// always written on the display's own cadence. Painting from a touch
+// handler or from a timer is what tears a swipe — the glass is then
+// composited whenever the browser gets to it, which is not when the photo
+// was moved, and a frame can catch it halfway between two positions of
+// the same move.
+var queued = false;
 
-function run() {
-  if (running) return;
-  running = true;
+function requestPaint() {
+  if (queued) return;
+  queued = true;
   requestFrame(step);
 }
 
 function step() {
-  running = false;
+  queued = false;
   if (slide && now() - slide.at >= slide.ms) land();
-  if (slide) run();
   paint();
+  // A photo still travelling asks for the next frame itself. A finger on
+  // the glass does not: it is repainted by the touchmove that moved it,
+  // and a drag held still costs nothing.
+  if (slide) requestPaint();
 }
 
 // Moves the slideshow on by `delta` photos, with nothing moving: the
@@ -451,6 +554,10 @@ function page(delta) {
   // Ask at once rather than at the next tick, so the photo is the first
   // thing on the wire.
   prefetch();
+  // And repaint at once, because a photo already held needs no wire at
+  // all: without this the glass waits for the half-second tick to notice
+  // the index moved.
+  requestPaint();
 }
 
 // The finger has left the glass. A pull past a third of the way across,
@@ -468,14 +575,15 @@ function release(dx, vx) {
 // Photos
 // ---------------------------------------------------------------
 
-// Asks for the photo on screen, the ones after it, and the one coming
-// into the gap if the glass is being pulled that way. Anything already
-// held or already asked for is left alone, so this is cheap enough to
-// call on every tick.
+// Asks for the photo on screen, the one before it and the three after it.
+// The window does not move with the glass: both neighbours are held
+// before a swipe starts, so letting go of a finger pulls a photo that is
+// already decoded and sitting in `cache`. Anything already held or
+// already asked for is left alone, so this is cheap enough to call on
+// every tick.
 function prefetch() {
   if (view.total === 0) return;
-  var back = pulling() < 0 ? 1 : 0;
-  for (var d = -back; d <= AHEAD; d++) {
+  for (var d = -BEHIND; d <= AHEAD; d++) {
     var index = neighbour(view.index, d);
     if (cache.has(index) || asked[index]) continue;
     // Only marked once it is actually on the wire: a want that never
@@ -534,12 +642,12 @@ function onFrame(buffer) {
     delete asked[index];
     return;
   }
-
   // Hand the bytes to an Image so the browser's own decoder does the
-  // work off the main thread; drawImage then blits the decoded bitmap
-  // without a line of per-pixel JavaScript. A Uint8Array is the Blob
-  // part older Safari takes without argument; a bare ArrayBuffer is not
-  // always one.
+  // decode, and scale it down to the glass in the same breath. Scaling
+  // here rather than at the first draw is the whole point: a photo that
+  // is scaled when it lands is a canvas by the time anything wants it,
+  // and a canvas blits one to one. A Uint8Array is the Blob part older
+  // Safari takes without argument; a bare ArrayBuffer is not always one.
   var bytes = new Uint8Array(buffer.slice(HEADER));
   readMeta(index, bytes);
   var blob = new Blob([bytes], { type: mime(bytes) });
@@ -551,12 +659,12 @@ function onFrame(buffer) {
     // still marked, so a photo that takes a second to decode is not read
     // off the disk again on the next tick.
     delete asked[index];
-    cache.set(index, photo);
+    cache.set(index, scaleFor(photo));
     trim();
     // Paint when the photo that just landed is the one on the glass, or
     // the one coming into the gap — which is the same test, since the
     // gap only exists in the direction the glass is being pulled.
-    if (index === neighbour(view.index, pulling())) paint();
+    if (index === neighbour(view.index, pulling())) requestPaint();
   };
   photo.onerror = function () {
     URL.revokeObjectURL(url);
@@ -617,7 +725,7 @@ function onWelcome(msg) {
   // there, so the glass settles where it is instead.
   drag = null;
   slide = null;
-  paint();
+  requestPaint();
   prefetch();
 }
 
@@ -643,7 +751,7 @@ function onRemoved(index) {
   // glass, so nothing half-finished can be trusted to land right.
   drag = null;
   slide = null;
-  paint();
+  requestPaint();
   prefetch();
 }
 
@@ -677,7 +785,7 @@ function connect() {
     // draw. The place is kept: the page never reloaded, so the photo on
     // the glass is still the right one.
     loaded = false;
-    paint();
+    requestPaint();
     // A frame on a wall runs for months: reconnect without being asked.
     setTimeout(connect, 1000);
   };
@@ -725,6 +833,10 @@ function onTouchStart(event) {
     lastX: first.clientX,
     at: now(),
   };
+  // The travel that was dropped above leaves the glass holding a photo
+  // part-way across, and the state now says zero. Say so now rather than
+  // let a finger that lands and then holds still stare at it.
+  requestPaint();
 }
 
 // `touch-action: none` is iOS 13 and later, so on the iPad 2 Safari still
@@ -763,7 +875,7 @@ function onTouchMove(event) {
       drag.axis = 'y';
     }
   }
-  paint();
+  requestPaint();
 }
 
 function onTouchEnd(event) {
@@ -865,8 +977,8 @@ canvas.addEventListener('touchcancel', onTouchCancel, false);
 resize();
 connect();
 // The slideshow lives here now: this is the only timer, and it is what
-// moves the photo, puts it on the glass, trims the cache, expires the
-// plate and notices a server that has stopped answering. A photo
-// travelling gets its own frames from `requestAnimationFrame` instead,
-// and stops asking for them the moment it lands.
+// moves the photo, trims the cache, expires the plate and notices a
+// server that has stopped answering. It asks for a frame rather than
+// drawing one, like everything else here. A photo travelling keeps
+// asking for frames of its own and stops the moment it lands.
 setInterval(tick, TICK);
