@@ -241,7 +241,6 @@ async fn serve_static(
     b"/" | b"/index.html" => {
       ("text/html; charset=utf-8", "client/index.html")
     }
-    b"/style.css" => ("text/css", "client/style.css"),
     b"/exif.js" => ("application/javascript", "client/exif.js"),
     b"/viewer.js" => ("application/javascript", "client/viewer.js"),
     _ => return serve_404(stream).await,

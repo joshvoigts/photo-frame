@@ -408,7 +408,13 @@ function tick() {
     // The photo the viewer stopped on gets its full time from here.
     view.changedAt = t;
   }
-  if (view.total !== 0 && view.interval_ms !== 0 && !drag && !slide) {
+  // A hold is a hold. `pausedUntil` is only ever left non-zero while it
+  // is still ahead of the clock, since the expiry above clears it, so
+  // this one reading is the whole question of whether to move on. Without
+  // it the slideshow keeps stepping through photos for the length of the
+  // hold and the plate says "paused" the whole time.
+  var held = view.pausedUntil !== 0;
+  if (view.total !== 0 && view.interval_ms !== 0 && !drag && !slide && !held) {
     var behind = Math.floor((t - view.changedAt) / view.interval_ms);
     if (behind > 0) {
       view.changedAt += behind * view.interval_ms;
