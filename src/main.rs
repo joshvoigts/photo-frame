@@ -2,6 +2,7 @@
 mod log;
 mod config;
 mod gallery;
+mod icon;
 mod library;
 mod protocol;
 mod ws;

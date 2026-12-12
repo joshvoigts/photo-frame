@@ -314,8 +314,9 @@ function drawSlide(index, dx) {
   var h = frame.height * scale;
   // Snapped to whole device pixels. A blit that lands on the pixel grid is
   // a copy; one that lands between pixels is resampled, every pixel of it.
-  // On a DPR 1 glass the rounding is a no-op; on a phone it is the
-  // difference between a copy and a resample.
+  // The price is that a drag moves in whole device pixels rather than
+  // continuously — one pixel at DPR 1, half a CSS pixel at DPR 2 — which
+  // reads as crispness rather than as stepping.
   var x = Math.round(((W - w) / 2 + dx) * DPR) / DPR;
   var y = Math.round(((H - h) / 2) * DPR) / DPR;
   g.drawImage(frame, x, y, w, h);
@@ -581,15 +582,24 @@ function release(dx, vx) {
 // already decoded and sitting in `cache`. Anything already held or
 // already asked for is left alone, so this is cheap enough to call on
 // every tick.
+//
+// The photo on the glass is asked for first. Arrivals are handled in the
+// order they come back and each one costs a scale, so on a cold start the
+// one being looked at should not queue behind the one behind it.
 function prefetch() {
   if (view.total === 0) return;
-  for (var d = -BEHIND; d <= AHEAD; d++) {
-    var index = neighbour(view.index, d);
-    if (cache.has(index) || asked[index]) continue;
-    // Only marked once it is actually on the wire: a want that never
-    // left would otherwise sit in `asked` until the socket came back.
-    if (send({ type: 'want', index: index })) asked[index] = true;
-  }
+  askFor(view.index);
+  for (var d = -BEHIND; d <= AHEAD; d++) askFor(neighbour(view.index, d));
+}
+
+// One photo onto the wire, unless it is already held or already asked
+// for. Asking twice for the same index is free, which is why `prefetch`
+// can name the current photo and then walk the whole window over it.
+function askFor(index) {
+  if (cache.has(index) || asked[index]) return;
+  // Only marked once it is actually on the wire: a want that never
+  // left would otherwise sit in `asked` until the socket came back.
+  if (send({ type: 'want', index: index })) asked[index] = true;
 }
 
 // The name of a photo, which only the info plate wants. It rides beside

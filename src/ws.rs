@@ -21,7 +21,9 @@ use tokio_tungstenite::WebSocketStream;
 /// awaits a permit before it will read the next message, so a ceiling
 /// below the window serialises its tail: the last want sits waiting for
 /// one of the first four to finish reading before its own disk read even
-/// starts. Six is the window plus room for a hide landing mid-window.
+/// starts. Six is the window plus one, so a want that arrives while the
+/// glass is already moving does not have to wait behind one that is
+/// already spent.
 ///
 /// It is still a ceiling rather than an unbounded queue, so a client
 /// asking for the whole library queues in its own read loop instead of
@@ -223,6 +225,18 @@ async fn serve_static(
   stream: &mut TcpStream,
   path: &[u8],
 ) -> io::Result<()> {
+  // The icon is drawn rather than stored, so there is no file to read
+  // for it. It is what iOS puts on the home screen; without one it
+  // screenshots the page instead and letterboxes the result.
+  if eq_bytes(path, b"/icon.png") {
+    return write_http_response(
+      stream,
+      "200 OK",
+      "image/png",
+      crate::icon::png(),
+    )
+    .await;
+  }
   let (ctype, file) = match path {
     b"/" | b"/index.html" => {
       ("text/html; charset=utf-8", "client/index.html")
@@ -282,10 +296,12 @@ fn request_path(head: &[u8]) -> Option<&[u8]> {
     b += 1;
   }
   let path = &head[a + 1..b];
-  // A query string or fragment is not part of the path. `/viewer.js?v=2`
-  // is the same file, and answering it with a 404 is a blank page that
-  // looks exactly like a server that never answered.
-  match path.iter().position(|&c| c == b'?' || c == b'#') {
+  // A query string is not part of the path. `/viewer.js?v=2` is the same
+  // file, and answering it with a 404 is a blank page that looks exactly
+  // like a server that never answered. A fragment is not handled because
+  // no client ever sends one: it is stripped by the browser before the
+  // request leaves.
+  match path.iter().position(|&c| c == b'?') {
     Some(cut) => Some(&path[..cut]),
     None => Some(path),
   }
@@ -390,6 +406,10 @@ mod tests {
   const WS_REQ: &[u8] = b"GET /ws HTTP/1.1\r\nHost: localhost:8124\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
   const STATIC_REQ: &[u8] =
     b"GET /viewer.js HTTP/1.1\r\nHost: localhost:8124\r\n\r\n";
+  const QUERY_REQ: &[u8] =
+    b"GET /viewer.js?v=2 HTTP/1.1\r\nHost: localhost:8124\r\n\r\n";
+  const WS_QUERY_REQ: &[u8] =
+    b"GET /ws?v=2 HTTP/1.1\r\nHost: localhost:8124\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
 
   #[test]
   fn parses_ws_request_path() {
@@ -401,12 +421,17 @@ mod tests {
     assert_eq!(request_path(STATIC_REQ), Some(&b"/viewer.js"[..]));
   }
 
-  const QUERY_REQ: &[u8] =
-    b"GET /viewer.js?v=2 HTTP/1.1\r\nHost: localhost:8124\r\n\r\n";
-
   #[test]
   fn a_query_string_is_not_part_of_the_path() {
     assert_eq!(request_path(QUERY_REQ), Some(&b"/viewer.js"[..]));
+  }
+
+  // The upgrade arm matches on the path, so a query string has to come
+  // off before the match or `/ws?v=2` falls through to the static files
+  // and answers a display that asked to be upgraded with a 404.
+  #[test]
+  fn a_query_string_still_reaches_the_websocket() {
+    assert_eq!(request_path(WS_QUERY_REQ), Some(&b"/ws"[..]));
   }
 
   #[test]

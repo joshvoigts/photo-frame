@@ -33,6 +33,8 @@ The page has no fullscreen button because iOS has nothing for one to call: Safar
 2. Share ▸ Add to Home Screen.
 3. Launch it from that icon. `apple-mobile-web-app-capable` makes it open as a standalone window — no address bar, no toolbars — and it stays that way on every launch.
 
+The tile itself is drawn by the server and served at `/icon.png` (`src/icon.rs`): a framed print on a dark wall. A page that declares no icon of its own is given a screenshot instead — iOS photographs the landscape page, drops it into a square tile and fills what is left with white, which is the white band under a small photo. The colours and the picture are constants at the top of `src/icon.rs`; change them and rebuild. iOS keeps the old tile until the app is removed from the home screen and added again.
+
 The status bar is the only chrome left. `apple-mobile-web-app-status-bar-style` is `black` in `index.html`: an opaque 20px bar with a white clock, which reads as part of the frame. `black-translucent` instead runs the photo underneath a transparent bar — true full bleed, at the cost of a clock over a bright sky.
 
 Two more things belong to the setup, not the page. Settings ▸ Display & Brightness ▸ Auto-Lock ▸ Never, or the display sleeps mid-slide (`navigator.wakeLock` is iOS 16.4 and later). And Settings ▸ Accessibility ▸ Guided Access pins the iPad to the page once it is up: triple-click the Home button to lock it, again to leave. That is what stops a wall display wandering off into another app.
@@ -79,7 +81,7 @@ Scaling alone does not deliver any of that, because `drawImage` into a canvas th
 
 The cache holds nothing else. A photo is never stored as the `Image` it arrived as and scaled later, however tempting that looks: it leaves a hole where a swipe can pull in something that is not yet a canvas, and the first blit of that decodes on the main thread mid-move. Scaling at arrival costs a frame when a photo happens to land mid-swipe, but it costs it on a photo the glass is not pulling — the window below already holds both neighbours.
 
-The cost is that the file's size is now the transfer cost. Holding a photo costs four bytes a pixel, but at the size it is *shown* rather than the size it arrived: a 12MP original is a few megabytes on the wire, around 48MB decoded, and a few megabytes once it is scaled to the glass. The frame holds five of them, so photos are still sized during ingestion rather than on the way out — a smaller file is a faster transfer — but the display is no longer the thing that runs out of memory.
+The cost is that the file's size is now the transfer cost. Holding a photo costs four bytes a pixel, but at the size it is *shown* rather than the size it arrived: a 12MP original is a few megabytes on the wire, around 48MB decoded, and a few megabytes once it is scaled to the glass. The frame holds seven of them rather than the five it asks for, because `trim` keeps three either side of the photo on the glass and the ones just paged past stay until they are three back. Photos are still sized during ingestion rather than on the way out, since a smaller file is a faster transfer, but the display is no longer the thing that runs out of memory.
 
 **The next photos are ready before they are needed.** A display asks for the photo it is showing, the one before it and the three after it, and re-asks whenever something is missing. The window does not move with the glass: everything in it is held before a swipe starts, so a finger pulls a photo that is already decoded and in memory rather than one still on the wire. Three ahead rather than two because a want costs a disk read, a transfer, a decode and a scale — most of a swipe cycle on its own — and at two the photo two slides ahead is not on the wire until the glass is one slide from it. That is enough margin for a pause and not enough for a fast run. A photo that will not decode is asked for once and then left alone, so a corrupt file cannot turn into a read every half second.
 
@@ -109,6 +111,7 @@ The cost is that the file's size is now the transfer cost. Holding a photo costs
 - `src/gallery.rs` — the catalog, the hide, and the sockets to tell
 - `src/protocol.rs` — wire messages
 - `src/ws.rs` — HTTP + websocket plumbing, static files, and answering a want
+- `src/icon.rs` — the home-screen icon, drawn and encoded as PNG
 - `client/` — the canvas page: its own clock, its own cache, black first and then the photo
 - `client/exif.js` — the EXIF block, read off the bytes a photo arrived as
 - `example/photo-frame.service` — example systemd user unit

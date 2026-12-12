@@ -8,7 +8,12 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black">
   <meta name="theme-color" content="#000000">
   <title>Photo Frame</title>
-  <link rel="icon" href="data:,">
+  <!-- The icon is drawn by the server, not stored: see src/icon.rs.
+       Without one, iOS screenshots the page for the home screen tile
+       and letterboxes a landscape capture into a square, which is the
+       white band under a small photo. -->
+  <link rel="icon" type="image/png" sizes="180x180" href="/icon.png">
+  <link rel="apple-touch-icon" href="/icon.png">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
