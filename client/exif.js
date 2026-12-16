@@ -9,6 +9,13 @@
 // handed to the decoder — nothing is asked of the server twice and no
 // pixel is touched.
 //
+// Two jobs live in that block. The camera tags are most of the plate, and
+// `UserComment` carries a photo-collect packet: `key=value` lines with the
+// caption, the model's probabilities, the source's format and pixels, and the
+// path it came from. The plate shows the caption, what the photo was called
+// and where it came from; the packet section below says what is left unread,
+// and why.
+//
 // ES5 like the rest of the page, and defensive throughout. EXIF is a
 // format written by hundreds of firmware versions, every offset in it is
 // read straight off the file, and a malformed block has to cost the info
@@ -26,6 +33,17 @@
   // Single and double (11 and 12) are sized but never read: nothing the
   // plate shows is stored as a float.
   var EXIF_SIZE = [0, 1, 1, 2, 4, 8, 1, 1, 2, 4, 8, 4, 8];
+
+  // Ceiling on how many values one entry may claim.
+  //
+  // Sized for the longest thing a photo carries rather than the longest thing
+  // a *camera* carries. A caption is a sentence, but the provenance packet in
+  // `UserComment` is `key=value` lines and runs to tens of kilobytes once a
+  // photo has absorbed a burst, and a cap sized for the first silently returns
+  // `null` for the second — a photo then simply shows no packet, which looks
+  // like a photo with no packet. The bounds check below is what actually
+  // protects the read; this one is only against an absurd count.
+  var MAX_COUNT = 65536;
 
   // -------------------------------------------------------------
   // Down to the EXIF block
@@ -123,20 +141,23 @@
   Tiff.prototype.value = function (type, count, at) {
     var size = EXIF_SIZE[type];
     if (!size || type === 11 || type === 12) return null;
-    if (count < 1 || count > 4096) return null;
+    if (count < 1 || count > MAX_COUNT) return null;
     if (at < 0 || at + size * count > this.n) return null;
     var i;
     if (type === 2) {
       // ASCII, NUL terminated, and the count includes the terminator.
-      // Bytes above 127 are passed through as they are: a camera writing
-      // Shift-JIS into a description is not something to guess at.
-      var text = '';
+      // Bytes above 127 are the writer's own charset rather than something to
+      // pass through one at a time — see `decodeText`, which is what stops a
+      // caption reading as `cafÃ©`. Control bytes are flattened first, which
+      // is safe to do before decoding because no part of a multi-byte
+      // sequence is ever below 0x80.
+      var chars = [];
       for (i = 0; i < count; i++) {
         var c = this.b[at + i];
         if (c === 0) break;
-        text += c < 32 ? ' ' : String.fromCharCode(c);
+        chars.push(c < 32 ? 32 : c);
       }
-      return text;
+      return decodeText(chars);
     }
     var out = [];
     for (i = 0; i < count; i++) {
@@ -182,6 +203,264 @@
     // IFDs chain, though in practice there is only ever the one.
     this.walk(this.u32(start + 2 + count * 12), depth + 1);
   };
+
+  // -------------------------------------------------------------
+  // Text: two charsets and one informed guess
+  // -------------------------------------------------------------
+
+  // Strict UTF-8, or null for bytes a conforming encoder would not write.
+  //
+  // Strict rather than forgiving, because the only thing to do with the answer
+  // is fall back to Latin-1 — and Latin-1 decodes *any* bytes. A lenient
+  // reader that accepted an overlong form or a stray continuation byte would
+  // hand back mojibake for a camera's Windows-1252 `Make` and leave nothing
+  // further to try.
+  function utf8(b) {
+    var out = '';
+    var i = 0;
+    var n = b.length;
+    var c, d, e, f, cp;
+    while (i < n) {
+      c = b[i];
+      if (c < 0x80) {
+        out += String.fromCharCode(c);
+        i += 1;
+        continue;
+      }
+      if (c >= 0xc2 && c <= 0xdf) {
+        if (i + 1 >= n) return null;
+        d = b[i + 1];
+        if (d < 0x80 || d > 0xbf) return null;
+        out += String.fromCharCode(((c & 0x1f) << 6) | (d & 0x3f));
+        i += 2;
+        continue;
+      }
+      if (c >= 0xe0 && c <= 0xef) {
+        if (i + 2 >= n) return null;
+        d = b[i + 1];
+        e = b[i + 2];
+        // 0xE0 cannot carry an overlong two-byte form, and 0xED cannot carry a
+        // surrogate — the two ranges that a decoder has to refuse on its own.
+        if (d < (c === 0xe0 ? 0xa0 : 0x80)) return null;
+        if (d > (c === 0xed ? 0x9f : 0xbf)) return null;
+        if (e < 0x80 || e > 0xbf) return null;
+        out += String.fromCharCode(
+          ((c & 0x0f) << 12) | ((d & 0x3f) << 6) | (e & 0x3f)
+        );
+        i += 3;
+        continue;
+      }
+      if (c >= 0xf0 && c <= 0xf4) {
+        if (i + 3 >= n) return null;
+        d = b[i + 1];
+        e = b[i + 2];
+        f = b[i + 3];
+        if (d < (c === 0xf0 ? 0x90 : 0x80)) return null;
+        if (d > (c === 0xf4 ? 0x8f : 0xbf)) return null;
+        if (e < 0x80 || e > 0xbf || f < 0x80 || f > 0xbf) return null;
+        cp =
+          ((c & 0x07) << 18) |
+          ((d & 0x3f) << 12) |
+          ((e & 0x3f) << 6) |
+          (f & 0x3f);
+        cp -= 0x10000;
+        out += String.fromCharCode(
+          0xd800 + (cp >> 10),
+          0xdc00 + (cp & 0x3ff)
+        );
+        i += 4;
+        continue;
+      }
+      return null; // 0x80-0xc1 and 0xf5-0xff are never valid
+    }
+    return out;
+  }
+
+  function latin1(b) {
+    var out = '';
+    for (var i = 0; i < b.length; i++) out += String.fromCharCode(b[i]);
+    return out;
+  }
+
+  // UTF-16 little endian, which is what a `UNICODE\0` charset prefix promises
+  // and what every other tool will assume of one.
+  //
+  // No surrogate pairing is needed: a JS string *is* a sequence of UTF-16 code
+  // units, so appending them one at a time reassembles an astral character by
+  // itself. A trailing odd byte is dropped, which is the right answer for a
+  // viewer — photo-collect refuses such a packet rather than writing one.
+  function utf16le(b) {
+    var out = '';
+    for (var i = 0; i + 1 < b.length; i += 2) {
+      out += String.fromCharCode(b[i] | (b[i + 1] << 8));
+    }
+    return out;
+  }
+
+  // Decoding the bytes of a text tag.
+  //
+  // EXIF calls the type ASCII and means nothing of the kind: a caption written
+  // by photo-collect is UTF-8 and a `Make` from a 2004 firmware is Latin-1, and
+  // nothing in the file tells them apart. Trying UTF-8 first is the only order
+  // that works, because a Latin-1 string whose high bytes happen to form valid
+  // sequences is rare and an accented caption failing to decode is not.
+  function decodeText(bytes) {
+    var text = utf8(bytes);
+    return text === null ? latin1(bytes) : text;
+  }
+
+  // -------------------------------------------------------------
+  // photo-collect's provenance packet
+  // -------------------------------------------------------------
+  //
+  // `UserComment` (0x9286) is where photo-collect writes what it knows about
+  // the file it stamped: an eight-byte Exif charset prefix and then
+  // `key=value` lines — `pc=1`, the source's format, bytes and mtime, its
+  // pixels before any resize, its sha256 and perceptual hash, the path it came
+  // from, the model's sixteen probabilities as JSON, the caption, and one line
+  // per source dedup folded into this photo.
+  //
+  // Most of it stays unread, and that is a decision rather than an omission. A
+  // sha256 and a nanosecond mtime exist so `rebuild` can re-create a database
+  // and so an ingest can key its cache — jobs a display has no part in — and a
+  // plate of hex is not information a wall can use. What the glass is good for
+  // is the caption, what the photo was called, and where it came from, so those
+  // are the lines this turns into. The rest is still in the tag map for anyone
+  // who adds a line to `lines()` below.
+
+  // The one payload shape this file reads. A `pc=` from a later build is
+  // refused rather than parsed over: keys may have been renamed or dropped, and
+  // guessing is how a viewer ends up printing somebody's perceptual hash under
+  // the label "Caption".
+  var PC_VERSION = 1;
+
+  // The charset prefixes Exif puts in front of a `UserComment`, as bytes.
+  var PC_ASCII = [
+    0x41, 0x53, 0x43, 0x49, 0x49, 0x00, 0x00, 0x00, // "ASCII\0\0\0"
+  ];
+  var PC_UNICODE = [
+    0x55, 0x4e, 0x49, 0x43, 0x4f, 0x44, 0x45, 0x00, // "UNICODE\0"
+  ];
+
+  // Question ids that are not categories.
+  //
+  // Inverted from photo-collect's list on purpose. The categories grow as a
+  // library is calibrated, so a viewer that listed the ones it knew would go
+  // stale quietly — a new question would simply never show up, which is a
+  // missing line nobody would think to look for. Conditions are the closed end
+  // of the set, and both of these say why a photo is weak rather than what it
+  // is of, so hiding those is the half that can afford to fall behind: the cost
+  // of forgetting one is a word on a plate.
+  var NOT_A_CATEGORY = { blur: true, sensitive: true };
+
+  // The probability at which an answer counts as a category.
+  //
+  // photo-collect reads its own from `[model] category_min`, and a viewer that
+  // never sees the config cannot. 0.5 is that project's shipped default, so the
+  // two agree unless an operator has moved it — in which case this plate is a
+  // little more or a little less generous than `photo-collect stats`.
+  var CATEGORY_MIN = 0.5;
+
+  // The raw bytes one entry holds, as a plain array — a `UserComment` comes out
+  // of the walk that way, and a typed array from anywhere else is normalised to
+  // the same shape so the helpers below can index it.
+  //
+  // Only byte-ish values count. A `UserComment` written as type 2 text is
+  // somebody's note in some other tool's spelling, and the NULs of a charset
+  // prefix would already be gone by the time it reached here, so treating it as
+  // a comment is both the safe and the correct answer.
+  function bytesOf(value) {
+    if (typeof value === 'number') return [value];
+    // A `UserComment` that arrived as text is not a packet, whatever it says.
+    if (typeof value === 'string') return null;
+    if (!value || typeof value.length !== 'number') return null;
+    var out = [];
+    for (var i = 0; i < value.length; i++) out.push(value[i] & 0xff);
+    return out;
+  }
+
+  function sameBytes(a, b) {
+    if (!a || a.length < b.length) return false;
+    for (var i = 0; i < b.length; i++) {
+      if (a[i] !== b[i]) return false;
+    }
+    return true;
+  }
+
+  // The packet's `key=value` lines, or null when these bytes hold nothing this
+  // file may read as one: no `UserComment`, a charset it does not speak, a
+  // comment that is not ours at all, or a payload version from a build that has
+  // not been written yet.
+  function packet(found) {
+    var raw = bytesOf(found[0x9286]);
+    if (!raw || raw.length <= PC_ASCII.length) return null;
+    var head = raw.slice(0, 8);
+    var rest = raw.slice(8);
+    var text = null;
+    if (sameBytes(head, PC_ASCII)) {
+      text = utf8(rest);
+      if (text === null) text = latin1(rest);
+    } else if (sameBytes(head, PC_UNICODE)) {
+      text = utf16le(rest);
+    }
+    if (text === null) return null;
+
+    // One pair per line, the value being everything after the first `=`,
+    // because a source path contains both spaces and `=`. Repeated keys — every
+    // `dup` line — stay in order rather than collapsing into one.
+    var pairs = [];
+    var rows = text.split('\n');
+    for (var i = 0; i < rows.length; i++) {
+      var eq = rows[i].indexOf('=');
+      if (eq > 0) pairs.push([rows[i].slice(0, eq), rows[i].slice(eq + 1)]);
+    }
+    var version = parseInt(pick(pairs, 'pc'), 10);
+    if (version !== PC_VERSION) return null;
+    return pairs;
+  }
+
+  // The first value a key carried, or ''.
+  function pick(pairs, key) {
+    for (var i = 0; i < pairs.length; i++) {
+      if (pairs[i][0] === key) return pairs[i][1];
+    }
+    return '';
+  }
+
+  // What the photo was called, out of the model's probabilities: every
+  // question's id at or above the floor, strongest first and then
+  // alphabetically — photo-collect's own reading of the same numbers.
+  //
+  // The JSON is keyed by question id and the question set changes between
+  // releases, so nothing here is looked up in a table of names: an id from a
+  // retired question shows as itself and a new one shows up without this file
+  // changing. A `null` is a question the model failed to answer, which is not
+  // an answer of zero and is not a category either.
+  function categories(text) {
+    if (!text) return '';
+    var answers;
+    try {
+      answers = JSON.parse(text);
+    } catch (err) {
+      return '';
+    }
+    if (!answers || typeof answers !== 'object') return '';
+    var hits = [];
+    for (var id in answers) {
+      if (!answers.hasOwnProperty(id)) continue;
+      if (NOT_A_CATEGORY[id]) continue;
+      var p = answers[id];
+      if (typeof p !== 'number' || !isFinite(p) || p < CATEGORY_MIN) continue;
+      hits.push([id, p]);
+    }
+    hits.sort(function (a, b) {
+      if (b[1] !== a[1]) return b[1] - a[1];
+      return a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0;
+    });
+    var names = [];
+    for (var i = 0; i < hits.length; i++) names.push(hits[i][0]);
+    return names.join(', ');
+  }
 
   // -------------------------------------------------------------
   // What the tags mean
@@ -279,6 +558,13 @@
     return String(Math.round(value * p) / p);
   }
 
+  // A description can be a paragraph, and a caption from a model that likes
+  // full stops can outstay a plate. The plate scrolls, so this is a courtesy
+  // rather than a guard.
+  function clip(value) {
+    return value.length > 200 ? value.slice(0, 199) + '\u2026' : value;
+  }
+
   // "2019:07:14 09:31:22" reads better as "2019-07-14 09:31".
   function date(value) {
     if (value.length < 16) return value;
@@ -312,22 +598,39 @@
     return ref === 'S' || ref === 'W' ? -value : value;
   }
 
-  // The plate's lines, in the order they are worth reading: what took the
-  // photo, when and where, then the exposure, then everything else. Only
-  // tags the file actually carries are emitted, so a phone photo shows a
-  // handful of lines and a DSLR original shows most of them.
+  // The plate's lines, in the order they are worth reading: what the photo is
+  // and what was said about it, then what took it and when and where, then the
+  // exposure, then everything else. Only tags the file actually carries are
+  // emitted, so a phone photo shows a handful of lines and a DSLR original
+  // shows most of them.
   function lines(found) {
     var out = [];
+    var pc = packet(found);
+    var described = typeof found[0x010e] === 'string' ? found[0x010e] : '';
+
+    // Caption first: on a wall it is the one line that says what you are
+    // looking at, where every line below it says only how. photo-collect
+    // writes the sentence twice — into `ImageDescription`, which is the tag
+    // every other tool reads, and into its packet — so the two get one line
+    // here rather than two. When they are not the same sentence both are
+    // shown, because a file whose tags disagree with its own packet is the
+    // thing worth seeing.
+    var caption = pc ? clip(pick(pc, 'alt')) : '';
+    if (caption) {
+      out.push({ label: 'Caption', value: caption });
+    } else if (described) {
+      out.push({ label: 'Description', value: clip(described) });
+    }
+
+    var called = pc ? categories(pick(pc, 'ans')) : '';
+    if (called) out.push({ label: 'Categories', value: called });
 
     function text(id, label, format) {
       var value = found[id];
       if (typeof value !== 'string' || !value) return;
       if (format) value = format(value);
       if (!value) return;
-      // A description can be a paragraph; the plate is not the place for
-      // one.
-      if (value.length > 200) value = value.slice(0, 199) + '\u2026';
-      out.push({ label: label, value: value });
+      out.push({ label: label, value: clip(value) });
     }
 
     function number(id, label, format) {
@@ -425,7 +728,31 @@
     text(0x0131, 'Software');
     text(0x013b, 'Artist');
     text(0x8298, 'Copyright');
-    text(0x010e, 'Description');
+    // The file's own description, in the one case the top of the plate did not
+    // already speak for: the same photo described with different words in the
+    // two places it can be described.
+    if (caption && described && described !== caption) {
+      text(0x010e, 'Description');
+    }
+
+    // Where the photo came from, and last, because a source path is the longest
+    // thing that can land on a plate and the least likely to be wanted. Two
+    // notes. photo-collect writes `src` only when `[output] identity` is
+    // `plain`, so a library that was told not to carry paths shows nothing
+    // here. And a path is deliberately not clipped: the plate scrolls, and a
+    // truncated path is a name that leads nowhere.
+    if (pc) {
+      var source = pick(pc, 'fmt');
+      var w = pick(pc, 'w');
+      var h = pick(pc, 'h');
+      // The source's own pixels, measured before any resize — which is why this
+      // is not the same pair as the `Pixels` line above, and on a resized
+      // keeper the two differ on purpose.
+      if (w && h) source += (source ? ' ' : '') + w + ' \u00d7 ' + h;
+      if (source) out.push({ label: 'Source', value: source });
+      var src = pick(pc, 'src');
+      if (src) out.push({ label: 'From', value: src });
+    }
 
     return out;
   }

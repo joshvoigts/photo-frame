@@ -237,19 +237,45 @@ async fn serve_static(
     )
     .await;
   }
-  let (ctype, file) = match path {
-    b"/" | b"/index.html" => {
-      ("text/html; charset=utf-8", "client/index.html")
-    }
-    b"/exif.js" => ("application/javascript", "client/exif.js"),
-    b"/viewer.js" => ("application/javascript", "client/viewer.js"),
-    _ => return serve_404(stream).await,
+  let Some((ctype, file)) = static_route(path) else {
+    return serve_404(stream).await;
   };
   match fs::read(file).await {
     Ok(body) => {
       write_http_response(stream, "200 OK", ctype, &body).await
     }
     Err(_) => serve_404(stream).await,
+  }
+}
+
+/// The page files, and what to call each one's type.
+///
+/// An allowlist rather than a read of whatever the request names: the server
+/// has no path handling beyond this, so a prefix match on a directory would
+/// have it hand out the photo tree, the config, and `Cargo.toml` with the same
+/// ease. A new page is a line here and nowhere else.
+///
+/// Every type spells out a charset, including the two scripts. Neither has a
+/// non-ASCII character in its code — the escapes are there for that — but both
+/// carry plenty in their comments, and a script served without one is decoded
+/// by whichever rule the browser happens to reach for.
+fn static_route(path: &[u8]) -> Option<(&'static str, &'static str)> {
+  match path {
+    b"/" | b"/index.html" => {
+      Some(("text/html; charset=utf-8", "client/index.html"))
+    }
+    b"/selftest.html" => {
+      Some(("text/html; charset=utf-8", "client/selftest.html"))
+    }
+    b"/exif.js" => Some((
+      "application/javascript; charset=utf-8",
+      "client/exif.js",
+    )),
+    b"/viewer.js" => Some((
+      "application/javascript; charset=utf-8",
+      "client/viewer.js",
+    )),
+    _ => None,
   }
 }
 
@@ -418,6 +444,43 @@ mod tests {
   #[test]
   fn parses_static_request_path() {
     assert_eq!(request_path(STATIC_REQ), Some(&b"/viewer.js"[..]));
+  }
+
+  // A page missing from the allowlist is a blank screen, and a page on the
+  // list with a name that does not match a file is the same blank screen with
+  // a 200 on it. Both are invisible from the display, which is the only place
+  // either page is ever opened, so the check lives here where a test run sees
+  // it instead.
+  #[test]
+  fn every_static_route_names_a_file_that_exists() {
+    for path in [
+      &b"/"[..],
+      &b"/index.html"[..],
+      &b"/selftest.html"[..],
+      &b"/exif.js"[..],
+      &b"/viewer.js"[..],
+    ] {
+      let Some((ctype, file)) = static_route(path) else {
+        panic!("{:?} is not routed at all", path);
+      };
+      assert!(
+        ctype.contains("charset=utf-8"),
+        "{file} has no charset"
+      );
+      assert!(
+        std::path::Path::new(file).is_file(),
+        "{path:?} is routed to {file}, which is not there"
+      );
+    }
+  }
+
+  // The exact two things a prefix match would have let through, and one that
+  // only looks like a route.
+  #[test]
+  fn an_unlisted_path_is_not_a_file() {
+    assert_eq!(static_route(b"/../Cargo.toml"), None);
+    assert_eq!(static_route(b"/photos/final/keeper.jpg"), None);
+    assert_eq!(static_route(b"/selftest.html.bak"), None);
   }
 
   #[test]
