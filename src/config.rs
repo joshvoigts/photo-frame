@@ -10,10 +10,11 @@ pub struct Config {
   pub addr: String,
   /// Root of the photo tree. Subfolders are walked recursively.
   pub root: PathBuf,
-  /// Folder the hide button moves a photo into. A relative value is
-  /// inside the photo root; the default is a dotfolder, which the scan
-  /// skips, so hidden photos never come back.
-  pub hidden: PathBuf,
+  /// Folder the hide button moves a photo into: the frame's word for
+  /// `photo-collect`'s `exclude/`. A relative value lives inside the
+  /// photo root; the default is a dotfolder, which the scan skips, so
+  /// a photo put away never walks back in.
+  pub exclude: PathBuf,
   /// How long a photo stays up before the slideshow moves on. Sent to
   /// every display on connect as its starting point.
   pub interval: Duration,
@@ -25,9 +26,31 @@ pub struct Config {
   pub seed: Option<u64>,
 }
 
+/// Reports a setting that changed name, so an upgrade says so instead of
+/// quietly disagreeing with the unit it boots under. An `Environment=`
+/// line nobody reads is indistinguishable from one nobody set: the frame
+/// keeps serving photos while the hide goes somewhere else entirely,
+/// which is the one way a hide fails without a trace. Reported rather
+/// than honoured — half a rename honoured is two names to learn.
+fn renamed(get: impl Fn(&str) -> Option<String>) -> Option<String> {
+  if get("PHOTO_EXCLUDE").is_some() {
+    return None;
+  }
+  get("PHOTO_HIDDEN").map(|value| {
+    format!("PHOTO_HIDDEN is now PHOTO_EXCLUDE; ignoring {value}")
+  })
+}
+
 impl Config {
   pub fn from_env() -> Config {
-    Config::parse(env::args().nth(1), |name| env::var(name).ok())
+    let get = |name: &str| env::var(name).ok();
+    // Printed here rather than in `main`, so the moved name lives next to
+    // the settings it moves, and goes to stdout with the rest of the
+    // startup lines a deployed frame leaves in its journal.
+    if let Some(note) = renamed(get) {
+      println!("warning: {note}");
+    }
+    Config::parse(env::args().nth(1), get)
   }
 
   /// Builds a config from an optional address argument and a name lookup.
@@ -51,9 +74,9 @@ impl Config {
     let root = PathBuf::from(
       get("PHOTO_ROOT").unwrap_or_else(|| "photos".to_string()),
     );
-    let hidden = {
+    let exclude = {
       let path = PathBuf::from(
-        get("PHOTO_HIDDEN").unwrap_or_else(|| ".hidden".to_string()),
+        get("PHOTO_EXCLUDE").unwrap_or_else(|| ".hidden".to_string()),
       );
       if path.is_absolute() {
         path
@@ -64,7 +87,7 @@ impl Config {
     Config {
       addr,
       root,
-      hidden,
+      exclude,
       interval: Duration::from_secs(
         number("PHOTO_INTERVAL", 10).max(1),
       ),
@@ -82,17 +105,25 @@ mod tests {
     parse_addr(None, pairs)
   }
 
+  /// A `get` over a fixed list of pairs, the same one `Config::parse` is
+  /// handed by the environment.
+  fn look<'a>(
+    pairs: &'a [(&'a str, &'a str)],
+  ) -> impl Fn(&str) -> Option<String> + 'a {
+    move |name: &str| {
+      pairs
+        .iter()
+        .find(|(key, _)| *key == name)
+        .map(|(_, value)| (*value).to_string())
+    }
+  }
+
   /// `argv_addr` is what was passed as the first command-line argument.
   fn parse_addr(
     argv_addr: Option<&str>,
     pairs: &[(&str, &str)],
   ) -> Config {
-    Config::parse(argv_addr.map(str::to_string), |name| {
-      pairs
-        .iter()
-        .find(|(key, _)| *key == name)
-        .map(|(_, value)| (*value).to_string())
-    })
+    Config::parse(argv_addr.map(str::to_string), look(pairs))
   }
 
   #[test]
@@ -102,9 +133,9 @@ mod tests {
     // publish the library to the network on its own.
     assert_eq!(cfg.addr, "127.0.0.1:8124");
     assert_eq!(cfg.root, PathBuf::from("photos"));
-    // Inside the tree, so hidden photos travel with the drive, and a
-    // dotfolder, so the scan never picks them up again.
-    assert_eq!(cfg.hidden, PathBuf::from("photos/.hidden"));
+    // Inside the tree, so a photo put away travels with the drive, and
+    // a dotfolder, so the scan never picks it up again.
+    assert_eq!(cfg.exclude, PathBuf::from("photos/.hidden"));
     assert_eq!(cfg.interval, Duration::from_secs(10));
     assert_eq!(cfg.pause, Duration::from_secs(120));
     // Unset, so each run picks its own order.
@@ -115,16 +146,16 @@ mod tests {
   fn reads_overrides() {
     let cfg = parse(&[
       ("PHOTO_ROOT", "/mnt/photos"),
-      ("PHOTO_HIDDEN", "away"),
+      ("PHOTO_EXCLUDE", "away"),
       ("PHOTO_INTERVAL", "3"),
       ("PHOTO_PAUSE", "30"),
       ("PHOTO_SEED", "42"),
     ]);
     assert_eq!(cfg.root, PathBuf::from("/mnt/photos"));
     assert_eq!(
-      cfg.hidden,
+      cfg.exclude,
       PathBuf::from("/mnt/photos/away"),
-      "a relative hidden folder lives inside the tree"
+      "a relative exclude folder lives inside the tree"
     );
     assert_eq!(cfg.interval, Duration::from_secs(3));
     assert_eq!(cfg.pause, Duration::from_secs(30));
@@ -141,9 +172,43 @@ mod tests {
   /// A systemd unit names the executable and carries no command line, so
   /// a deployed server has to be able to hear its address from here.
   #[test]
-  fn an_absolute_hidden_folder_stays_where_it_says() {
-    let cfg = parse(&[("PHOTO_HIDDEN", "/mnt/trash")]);
-    assert_eq!(cfg.hidden, PathBuf::from("/mnt/trash"));
+  fn an_absolute_exclude_folder_stays_where_it_says() {
+    let cfg = parse(&[("PHOTO_EXCLUDE", "/mnt/photos/exclude")]);
+    assert_eq!(cfg.exclude, PathBuf::from("/mnt/photos/exclude"));
+  }
+
+  /// The upgrade path: a deployed unit keeps its old `Environment=` line,
+  /// and the frame has to say the name moved instead of hiding photos
+  /// somewhere the operator never asked for.
+  #[test]
+  fn an_old_name_is_reported_as_moved() {
+    let note =
+      renamed(look(&[("PHOTO_HIDDEN", "/mnt/photos/exclude")]));
+    assert_eq!(
+      note,
+      Some(
+        "PHOTO_HIDDEN is now PHOTO_EXCLUDE; ignoring /mnt/photos/exclude"
+          .to_string()
+      ),
+      "the notice names both spellings and the value it is dropping"
+    );
+  }
+
+  #[test]
+  fn a_setting_under_its_new_name_says_nothing() {
+    assert_eq!(
+      renamed(look(&[
+        ("PHOTO_HIDDEN", "away"),
+        ("PHOTO_EXCLUDE", "/mnt/photos/exclude")
+      ])),
+      None,
+      "a unit that carries both has already moved"
+    );
+    assert_eq!(
+      renamed(look(&[])),
+      None,
+      "and a clean start is silent"
+    );
   }
 
   #[test]

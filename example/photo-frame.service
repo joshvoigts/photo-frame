@@ -23,9 +23,14 @@ ExecStart=%h/photo-frame/target/release/photo-frame 0.0.0.0:8124
 # Any setting from the README can go here. PHOTO_ROOT defaults to
 # "photos" inside the working directory.
 #Environment=PHOTO_ROOT=/mnt/photos
-# A relative PHOTO_HIDDEN is inside PHOTO_ROOT, where the hide button
-# moves photos. Dotfolders are never scanned, so .hidden stays hidden.
-#Environment=PHOTO_HIDDEN=.hidden
+# PHOTO_EXCLUDE is where the hide button moves photos. Relative, it
+# lives inside PHOTO_ROOT; the default .hidden is a dotfolder, which
+# the scan never walks, so a photo put away does not come back.
+# With photo-collect, point it at that tool's exclude/ folder instead
+# and a hidden photo stays excluded. Absolute, and on the same
+# filesystem as PHOTO_ROOT: the hide is a rename, and a rename cannot
+# cross a mount point.
+#Environment=PHOTO_EXCLUDE=/mnt/photos/exclude
 #Environment=PHOTO_INTERVAL=10
 #Environment=PHOTO_PAUSE=120
 #Environment=PHOTO_SEED=0

@@ -28,13 +28,14 @@ pub struct Library {
 }
 
 impl Library {
-  /// Walks `root` for photos and sorts them into display order. `hidden`
-  /// is skipped even when it sits inside the tree under a name that is not
-  /// a dotfolder, so photos put away are never scanned back in.
+  /// Walks `root` for photos and sorts them into display order.
+  /// `exclude` is skipped even when it sits inside the tree under a name
+  /// that is not a dotfolder, so photos put away are never scanned back
+  /// in.
   pub fn scan(
     root: &Path,
     seed: u64,
-    hidden: &Path,
+    exclude: &Path,
   ) -> io::Result<Library> {
     if !root.is_dir() {
       return Err(Error::new(
@@ -43,7 +44,7 @@ impl Library {
       ));
     }
     let mut photos = Vec::new();
-    walk(root, 0, hidden, &mut photos);
+    walk(root, 0, exclude, &mut photos);
     let mut keyed: Vec<(u64, PathBuf)> = photos
       .into_iter()
       .map(|path| {
@@ -94,7 +95,7 @@ impl Library {
 fn walk(
   dir: &Path,
   depth: usize,
-  hidden: &Path,
+  exclude: &Path,
   out: &mut Vec<PathBuf>,
 ) {
   if depth > MAX_DEPTH {
@@ -118,11 +119,11 @@ fn walk(
     };
     if meta.is_dir() {
       // Compared by canonical path so the spelling of PHOTO_ROOT and
-      // PHOTO_HIDDEN does not matter.
-      if same_dir(&path, hidden) {
+      // PHOTO_EXCLUDE does not matter.
+      if same_dir(&path, exclude) {
         continue;
       }
-      walk(&path, depth + 1, hidden, out);
+      walk(&path, depth + 1, exclude, out);
     } else if meta.is_file() && is_photo(&path) {
       out.push(path);
     }
@@ -201,7 +202,7 @@ mod tests {
       .collect()
   }
 
-  /// Scans with a hidden folder no test has to create; the scan's own
+  /// Scans with an exclude folder no test has to create; the scan's own
   /// dotfolder rule covers it either way.
   fn scan(dir: &Path, seed: u64) -> io::Result<Library> {
     Library::scan(dir, seed, &dir.join(".hidden"))
@@ -243,15 +244,15 @@ mod tests {
   }
 
   #[test]
-  fn the_hidden_folder_is_not_scanned_back_in() {
-    let dir = scratch("hidden");
+  fn the_exclude_folder_is_not_scanned_back_in() {
+    let dir = scratch("exclude");
     touch(&dir, "keep.jpg");
     touch(&dir, "away/put.jpg");
     let library = Library::scan(&dir, 0, &dir.join("away")).unwrap();
     assert_eq!(
       library.len(),
       1,
-      "a hidden folder is never a photo source"
+      "an exclude folder is never a photo source"
     );
     assert_eq!(library.name(0), "keep.jpg");
     fs::remove_dir_all(&dir).unwrap();

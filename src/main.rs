@@ -27,11 +27,11 @@ async fn main() -> io::Result<()> {
   // a good one can be pinned.
   let seed = cfg.seed.unwrap_or_else(random_seed);
   // Scan before binding, so a bad photo root fails loudly at startup
-  // instead of leaving a server up with nothing to show. The hidden
+  // instead of leaving a server up with nothing to show. The exclude
   // folder is created afterwards: it does not need to exist for the scan
   // to skip it, and creating it first would conjure up a missing root.
-  let library = Library::scan(&cfg.root, seed, &cfg.hidden)?;
-  fs::create_dir_all(&cfg.hidden)?;
+  let library = Library::scan(&cfg.root, seed, &cfg.exclude)?;
+  fs::create_dir_all(&cfg.exclude)?;
   println!(
     "{} photos from {} (order seed {seed})",
     library.len(),
@@ -41,7 +41,7 @@ async fn main() -> io::Result<()> {
     "  {:?} per slide, {:?} pause after a swipe",
     cfg.interval, cfg.pause
   );
-  println!("  hiding photos into {}", cfg.hidden.display());
+  println!("  hiding photos into {}", cfg.exclude.display());
   let listener = TcpListener::bind(&cfg.addr).await?;
   println!("photo frame on http://{}", cfg.addr);
 
@@ -51,7 +51,7 @@ async fn main() -> io::Result<()> {
   // a path, not the gallery.
   let gallery = Arc::new(Mutex::new(Gallery::new(
     library,
-    cfg.hidden.clone(),
+    cfg.exclude.clone(),
     seed,
     cfg.interval,
     cfg.pause,

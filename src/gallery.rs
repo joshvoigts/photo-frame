@@ -28,8 +28,8 @@ pub const HEARTBEAT: Duration = Duration::from_secs(600);
 /// in sync.
 pub struct Gallery {
   library: Library,
-  /// Where hide moves a photo.
-  hidden: PathBuf,
+  /// Where hide moves a photo: the frame's word for `exclude/`.
+  exclude: PathBuf,
   /// The house defaults a display starts from.
   welcome: Welcome,
   clients: Vec<UnboundedSender<Message>>,
@@ -41,7 +41,7 @@ impl Gallery {
   /// disagree with the photos on offer.
   pub fn new(
     library: Library,
-    hidden: PathBuf,
+    exclude: PathBuf,
     seed: u64,
     interval: Duration,
     pause: Duration,
@@ -54,7 +54,7 @@ impl Gallery {
         pause_ms: pause.as_millis() as u64,
       },
       library,
-      hidden,
+      exclude,
       clients: Vec::new(),
     }
   }
@@ -92,7 +92,7 @@ impl Gallery {
     self.clients.push(tx);
   }
 
-  /// Moves the photo at `index` into the hidden folder and tells every
+  /// Moves the photo at `index` into the exclude folder and tells every
   /// display. A failed move leaves the photo where it is and the
   /// displays untouched. On one filesystem the move is a metadata
   /// rename, so it is cheap enough to do here rather than add a round
@@ -103,7 +103,7 @@ impl Gallery {
       return;
     }
     let from = self.library.path(index).to_path_buf();
-    let to = free_name(&self.hidden.join(self.library.name(index)));
+    let to = free_name(&self.exclude.join(self.library.name(index)));
     if let Err(err) = move_photo(&from, &to) {
       eprintln!("could not hide {}: {err}", from.display());
       return;
@@ -140,7 +140,7 @@ impl Gallery {
   }
 }
 
-/// Renames a photo into the hidden folder, creating the subfolders its
+/// Renames a photo into the exclude folder, creating the subfolders its
 /// relative path needs. On one filesystem a rename is metadata only: no
 /// copying, no re-encoding, and the file keeps its own timestamp.
 fn move_photo(from: &Path, to: &Path) -> io::Result<()> {
@@ -188,10 +188,10 @@ mod tests {
     }
     let library =
       Library::scan(&dir, 0, &dir.join(".hidden")).unwrap();
-    let hidden = dir.join(".hidden");
+    let exclude = dir.join(".hidden");
     let gallery = Gallery::new(
       library,
-      hidden.clone(),
+      exclude.clone(),
       0,
       Duration::from_secs(10),
       Duration::from_secs(120),
@@ -298,9 +298,9 @@ mod tests {
   #[test]
   fn hiding_never_overwrites_a_photo_already_put_away() {
     let (mut gallery, dir) = gallery("collide", 2);
-    fs::create_dir_all(&gallery.hidden).unwrap();
+    fs::create_dir_all(&gallery.exclude).unwrap();
     let name = gallery.library.name(0);
-    let taken = gallery.hidden.join(&name);
+    let taken = gallery.exclude.join(&name);
     fs::write(&taken, b"already here").unwrap();
     gallery.hide(0);
     assert_eq!(
@@ -309,7 +309,7 @@ mod tests {
       "the photo already put away is untouched"
     );
     assert!(
-      gallery.hidden.join("0-1.jpg").is_file(),
+      gallery.exclude.join("0-1.jpg").is_file(),
       "the one just hidden was numbered instead"
     );
     fs::remove_dir_all(&dir).unwrap();

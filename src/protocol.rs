@@ -50,7 +50,7 @@ pub enum ClientMsg {
   /// showing and for the ones it wants ready next.
   #[serde(rename = "want")]
   Want { index: u32 },
-  /// Move the photo at `index` out of the library and into the hidden
+  /// Move the photo at `index` out of the library and into the exclude
   /// folder. The client names the photo it is looking at; the server
   /// decides which file that is.
   #[serde(rename = "hide")]
