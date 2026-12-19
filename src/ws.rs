@@ -2,7 +2,11 @@ use crate::gallery::Gallery;
 use crate::protocol::{self, parse_client_msg, ClientMsg};
 use futures_channel::mpsc::{unbounded, UnboundedSender};
 use futures_util::{future, pin_mut, StreamExt};
-use std::{io, sync::Arc};
+use std::{
+  io,
+  path::{Path, PathBuf},
+  sync::Arc,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, Semaphore};
@@ -15,27 +19,36 @@ use tokio_tungstenite::WebSocketStream;
 
 /// Photos one display may have in flight at once.
 ///
-/// A display asks for a window around the photo it is showing — one
-/// behind it, itself, and three after it, which is five — and asks for
+/// A display asks for a window around the photo it is showing — two
+/// behind it, itself, and three after it, which is six — and asks for
 /// the whole window at once when it lands on a new photo. The read loop
 /// awaits a permit before it will read the next message, so a ceiling
 /// below the window serialises its tail: the last want sits waiting for
-/// one of the first four to finish reading before its own disk read even
-/// starts. Six is the window plus one, so a want that arrives while the
+/// one of the first five to finish reading before its own disk read even
+/// starts. Seven is the window plus one, so a want that arrives while the
 /// glass is already moving does not have to wait behind one that is
 /// already spent.
+///
+/// The window is six on purpose: it is also the wall of tiles a pinch
+/// opens, which wants every photo on it already in hand. A ceiling that
+/// cannot keep up with it is a wall that fills in one tile at a time.
 ///
 /// It is still a ceiling rather than an unbounded queue, so a client
 /// asking for the whole library queues in its own read loop instead of
 /// filling memory with megabytes nobody is going to draw.
-const IN_FLIGHT: usize = 6;
+const IN_FLIGHT: usize = 7;
 
 /// Routes one accepted connection: serve static files or upgrade to
 /// WebSocket. Every connection says who asked for what, so a display that
 /// shows nothing can be told apart from a display that never reached us.
+///
+/// `thumbs` is the folder of small copies, or None when there is none —
+/// decided once at startup, so a request cannot ask for a folder of its
+/// own choosing.
 pub async fn handle_connection(
   mut stream: TcpStream,
   gallery: Arc<Mutex<Gallery>>,
+  thumbs: Option<PathBuf>,
 ) {
   let peer = match stream.peer_addr() {
     Ok(addr) => addr.to_string(),
@@ -56,7 +69,7 @@ pub async fn handle_connection(
     }
     Some(path) => {
       println!("{peer} {}", String::from_utf8_lossy(path));
-      let _ = serve_static(&mut stream, path).await;
+      let _ = serve_static(&mut stream, path, &thumbs).await;
     }
     None => {
       println!("{peer} unreadable request: {}", first_bytes(&head));
@@ -167,11 +180,11 @@ async fn client_loop(
         continue;
       }
       match parse_client_msg(msg.to_text().unwrap_or_default()) {
-        Some(ClientMsg::Want { index }) => {
-          want(&tx, &gallery, &permits, index).await;
+        Some(ClientMsg::Want { id }) => {
+          want(&tx, &gallery, &permits, id).await;
         }
-        Some(ClientMsg::Hide { index }) => {
-          gallery.lock().await.hide(index);
+        Some(ClientMsg::Hide { id }) => {
+          gallery.lock().await.hide(id);
         }
         None => {}
       }
@@ -184,20 +197,25 @@ async fn client_loop(
   future::select(inbound, outbound).await;
 }
 
-/// Sends one photo: its name as a word, then its bytes as a frame.
+/// Sends one photo: its bytes as one frame, with its id in front.
+///
+/// The name is not sent alongside it. Every name went out in the welcome's
+/// listing, so the picture is the only thing left worth a round trip, and
+/// the two can no longer arrive in the wrong order because only one of them
+/// arrives at all.
 ///
 /// Reading happens on a blocking thread, because a photo on a spinning
 /// disk or an SD card is not something to do inside the async loop. The
-/// index is carried through untouched, so a hide that lands while the
+/// id is carried through untouched, so a hide that lands while the
 /// read is in flight simply means the client drops a frame it no longer
-/// wants — it clears what it holds on every removal anyway.
+/// wants.
 async fn want(
   tx: &UnboundedSender<Message>,
   gallery: &Arc<Mutex<Gallery>>,
   permits: &Arc<Semaphore>,
-  index: u32,
+  id: u32,
 ) {
-  let Some((path, name)) = gallery.lock().await.photo(index) else {
+  let Some(path) = gallery.lock().await.photo(id) else {
     return;
   };
   // Taking the permit here rather than spawning and counting is what
@@ -206,13 +224,12 @@ async fn want(
   let Ok(permit) = permits.clone().acquire_owned().await else {
     return;
   };
-  let _ = tx.unbounded_send(protocol::photo(index, &name));
   let tx = tx.clone();
   task::spawn_blocking(move || {
     let _permit = permit;
     match std::fs::read(&path) {
       Ok(bytes) => {
-        let _ = tx.unbounded_send(protocol::frame(index, &bytes));
+        let _ = tx.unbounded_send(protocol::frame(id, &bytes));
       }
       Err(err) => {
         eprintln!("could not read {}: {err}", path.display())
@@ -224,6 +241,7 @@ async fn want(
 async fn serve_static(
   stream: &mut TcpStream,
   path: &[u8],
+  thumbs: &Option<PathBuf>,
 ) -> io::Result<()> {
   // The icon is drawn rather than stored, so there is no file to read
   // for it. It is what iOS puts on the home screen; without one it
@@ -237,6 +255,9 @@ async fn serve_static(
     )
     .await;
   }
+  if let Some(relative) = path.strip_prefix(b"/thumbs/") {
+    return serve_thumb(stream, relative, thumbs).await;
+  }
   let Some((ctype, file)) = static_route(path) else {
     return serve_404(stream).await;
   };
@@ -245,6 +266,129 @@ async fn serve_static(
       write_http_response(stream, "200 OK", ctype, &body).await
     }
     Err(_) => serve_404(stream).await,
+  }
+}
+
+/// One small copy of a photo, at the same path relative to the thumbnail
+/// folder that the photo has relative to the root. That is how
+/// `photo-collect` names them, and it is the only mapping that survives a
+/// tree with subfolders — the same relative path the hide button already
+/// preserves.
+///
+/// The request is never used as a path. It is decoded, split into parts, and
+/// any part that is empty or climbs out of the folder is refused; what is
+/// left then has to resolve to a file the scan would have called a
+/// photograph, inside that folder and nowhere else.
+async fn serve_thumb(
+  stream: &mut TcpStream,
+  relative: &[u8],
+  thumbs: &Option<PathBuf>,
+) -> io::Result<()> {
+  let Some(dir) = thumbs else {
+    return serve_404(stream).await;
+  };
+  let Some(name) = requested_name(relative) else {
+    return serve_404(stream).await;
+  };
+  let Some(path) = thumb_path(dir, &name).await else {
+    return serve_404(stream).await;
+  };
+  match fs::read(&path).await {
+    Ok(body) => {
+      write_http_response(stream, "200 OK", image_type(&path), &body)
+        .await
+    }
+    Err(_) => serve_404(stream).await,
+  }
+}
+
+/// The file one thumbnail request resolves to, or None when it does not
+/// resolve to a picture inside the folder.
+///
+/// Canonicalizing both ends is the check a name cannot make by itself. The
+/// textual refusal of `..` stops a request that says it wants to climb, but
+/// a symbolic link — one file pointed at a picture elsewhere, or one folder
+/// pointed at a whole tree — reaches the same place without ever saying so.
+async fn thumb_path(root: &Path, name: &str) -> Option<PathBuf> {
+  let root = fs::canonicalize(root).await.ok()?;
+  let path = root.join(name);
+  if !crate::library::is_photo(&path) {
+    return None;
+  }
+  let target = fs::canonicalize(&path).await.ok()?;
+  if !target.starts_with(&root) || !crate::library::is_photo(&target)
+  {
+    return None;
+  }
+  Some(target)
+}
+
+/// The requested name, or None when it is not a plain relative path.
+///
+/// Percent-escapes are decoded first, because that is what a browser sends
+/// for a name with a space or an accent in it, and validation has to happen
+/// on what the filesystem will see. A decoded `..` is as much a climb as a
+/// written one. A backslash is left alone — on this platform it is a legal
+/// character in a file name, not a separator.
+fn requested_name(relative: &[u8]) -> Option<String> {
+  let decoded = percent_decoded(relative);
+  let text = std::str::from_utf8(&decoded).ok()?;
+  if text.is_empty() || text.contains('\0') {
+    return None;
+  }
+  for part in text.split('/') {
+    if part.is_empty() || part == "." || part == ".." {
+      return None;
+    }
+  }
+  Some(text.to_string())
+}
+
+/// Percent-decoding, one pass. An escape that is not three valid characters
+/// stays literal, so a name carrying a real `%` — sent as `%25` — survives,
+/// while `%2e%2e` becomes the `..` that the check above then refuses.
+fn percent_decoded(input: &[u8]) -> Vec<u8> {
+  let mut out = Vec::with_capacity(input.len());
+  let mut i = 0;
+  while i < input.len() {
+    if input[i] == b'%' && i + 2 < input.len() {
+      let high = hex_value(input[i + 1]);
+      let low = hex_value(input[i + 2]);
+      if let (Some(high), Some(low)) = (high, low) {
+        out.push(high * 16 + low);
+        i += 3;
+        continue;
+      }
+    }
+    out.push(input[i]);
+    i += 1;
+  }
+  out
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+  match byte {
+    b'0'..=b'9' => Some(byte - b'0'),
+    b'a'..=b'f' => Some(byte - b'a' + 10),
+    b'A'..=b'F' => Some(byte - b'A' + 10),
+    _ => None,
+  }
+}
+
+/// What to call a picture in the `Content-Type`. Only extensions the scan
+/// takes can reach here, so this is a closed list.
+fn image_type(path: &Path) -> &'static str {
+  let ext = path
+    .extension()
+    .and_then(|ext| ext.to_str())
+    .unwrap_or("")
+    .to_ascii_lowercase();
+  match ext.as_str() {
+    "png" => "image/png",
+    "webp" => "image/webp",
+    "gif" => "image/gif",
+    // `jpg` and `jpeg`, the only two left standing.
+    _ => "image/jpeg",
   }
 }
 
@@ -481,6 +625,147 @@ mod tests {
     assert_eq!(static_route(b"/../Cargo.toml"), None);
     assert_eq!(static_route(b"/photos/final/keeper.jpg"), None);
     assert_eq!(static_route(b"/selftest.html.bak"), None);
+    // Neither half of the thumbnail route is an allowlisted page: the
+    // folder is reached only through the `/thumbs/` branch, and `/thumbs`
+    // on its own names a directory, which is nothing to serve.
+    assert_eq!(static_route(b"/thumbs"), None);
+    assert_eq!(static_route(b"/thumbs/trip/beach.jpg"), None);
+  }
+
+  /// What `/thumbs/<name>` is willing to turn into a path: a plain
+  /// relative name, subfolders and all, and nothing that climbs.
+  ///
+  /// A climb is refused rather than resolved away — and the name is decoded
+  /// before it is checked, because `%2e%2e` is exactly what a browser sends
+  /// for a `..` it has just escaped. A real `%` arrives as `%25`, so it
+  /// survives one pass of decoding and a stray `%` that is not an escape
+  /// stays literal.
+  #[test]
+  fn a_thumb_request_is_a_name_and_nothing_else() {
+    assert_eq!(
+      requested_name(b"trip/beach.jpg"),
+      Some("trip/beach.jpg".to_string()),
+      "subfolders are the normal case, not the exception"
+    );
+    assert_eq!(
+      requested_name(b"20240714-143022_a1b2c3d4.jpg"),
+      Some("20240714-143022_a1b2c3d4.jpg".to_string())
+    );
+    assert_eq!(requested_name(b""), None, "an empty name");
+    assert_eq!(requested_name(b"../Cargo.toml"), None);
+    assert_eq!(requested_name(b"../../etc/passwd"), None);
+    assert_eq!(
+      requested_name(b"final/../../etc/passwd"),
+      None,
+      "a climb is a climb from inside a folder too"
+    );
+    assert_eq!(requested_name(b"./beach.jpg"), None);
+    assert_eq!(requested_name(b"trip//beach.jpg"), None);
+    assert_eq!(requested_name(b"bad\xff.jpg"), None, "not UTF-8");
+    assert_eq!(
+      requested_name(b"bad\0.jpg"),
+      None,
+      "a nul is not a name"
+    );
+    // What the client's escaping actually puts on the wire.
+    assert_eq!(
+      requested_name(b"my%20beach.jpg"),
+      Some("my beach.jpg".to_string()),
+      "a name with a space is ordinary, not a 404"
+    );
+    assert_eq!(
+      requested_name(b"caf%C3%A9.jpg"),
+      Some("café.jpg".to_string()),
+      "and so is one with an accent"
+    );
+    assert_eq!(
+      requested_name(b"100%.jpg"),
+      Some("100%.jpg".to_string()),
+      "a percent that is not an escape stays a percent"
+    );
+    // A climb that is only a climb once decoded.
+    assert_eq!(
+      requested_name(b"%2e%2e/Cargo.toml"),
+      None,
+      "an escaped climb is still a climb"
+    );
+    assert_eq!(
+      requested_name(b"a%2F..%2Fb.jpg"),
+      None,
+      "an escaped separator makes a separator"
+    );
+    assert_eq!(
+      requested_name(b"%00beach.jpg"),
+      None,
+      "an escaped nul is still not a name"
+    );
+  }
+
+  fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir()
+      .join(format!("photo-frame-ws-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+  }
+
+  fn touch(dir: &Path, name: &str) {
+    let path = dir.join(name);
+    if let Some(parent) = path.parent() {
+      std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(path, b"x").unwrap();
+  }
+
+  /// The check a name cannot make by itself. `requested_name` turns away a
+  /// request that says it wants to climb, but a symbolic link reaches the
+  /// same place without saying anything — and a folder of thumbnails is the
+  /// one branch the server is willing to read outside its allowlist.
+  #[cfg(unix)]
+  #[tokio::test(flavor = "current_thread")]
+  async fn a_thumb_does_not_follow_a_link_out_of_its_folder() {
+    use std::os::unix::fs::symlink;
+
+    let dir = scratch("thumb-link");
+    let root = dir.join("thumbs");
+    let outside = dir.join("outside");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    touch(&root, "trip/keeper.jpg");
+    let secret = outside.join("secret.jpg");
+    touch(&outside, "secret.jpg");
+    symlink(&secret, root.join("link.jpg")).unwrap();
+    symlink(&outside, root.join("tree")).unwrap();
+
+    assert!(
+      thumb_path(&root, "trip/keeper.jpg").await.is_some(),
+      "a picture that really is in the folder is served"
+    );
+    assert!(
+      thumb_path(&root, "link.jpg").await.is_none(),
+      "but a link out of it is not"
+    );
+    assert!(
+      thumb_path(&root, "tree/secret.jpg").await.is_none(),
+      "nor is a folder of links"
+    );
+    assert!(
+      thumb_path(&root, "trip/keeper.png").await.is_none(),
+      "and a name with no file behind it is nothing to serve"
+    );
+
+    std::fs::remove_dir_all(&dir).unwrap();
+  }
+
+  /// Only extensions the scan takes reach this, so the closed list is the
+  /// whole story.
+  #[test]
+  fn a_thumb_is_served_as_what_it_is() {
+    assert_eq!(image_type(Path::new("a.jpg")), "image/jpeg");
+    assert_eq!(image_type(Path::new("a.JPEG")), "image/jpeg");
+    assert_eq!(image_type(Path::new("trip/a.png")), "image/png");
+    assert_eq!(image_type(Path::new("a.webp")), "image/webp");
+    assert_eq!(image_type(Path::new("a.gif")), "image/gif");
   }
 
   #[test]

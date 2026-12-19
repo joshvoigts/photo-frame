@@ -27,11 +27,26 @@ async fn main() -> io::Result<()> {
   // a good one can be pinned.
   let seed = cfg.seed.unwrap_or_else(random_seed);
   // Scan before binding, so a bad photo root fails loudly at startup
-  // instead of leaving a server up with nothing to show. The exclude
-  // folder is created afterwards: it does not need to exist for the scan
-  // to skip it, and creating it first would conjure up a missing root.
-  let library = Library::scan(&cfg.root, seed, &cfg.exclude)?;
+  // instead of leaving a server up with nothing to show. Two folders are
+  // out of the walk: the one photos are hidden into, which must not walk
+  // back in, and the one holding small copies, which are not photographs
+  // even though they end in `.jpg`. The exclude folder is created
+  // afterwards: it does not need to exist for the scan to skip it, and
+  // creating it first would conjure up a missing root.
+  let library = Library::scan(
+    &cfg.root,
+    seed,
+    &[cfg.exclude.clone(), cfg.thumbs.clone()],
+  )?;
   fs::create_dir_all(&cfg.exclude)?;
+  // Small copies are only worth a display asking for when the folder is
+  // really there. A wall opens with six requests at once, and six 404s is
+  // a wall that stays black with nothing on the glass to say why.
+  let thumbs = if cfg.thumbs.is_dir() {
+    Some(cfg.thumbs.clone())
+  } else {
+    None
+  };
   println!(
     "{} photos from {} (order seed {seed})",
     library.len(),
@@ -42,6 +57,9 @@ async fn main() -> io::Result<()> {
     cfg.interval, cfg.pause
   );
   println!("  hiding photos into {}", cfg.exclude.display());
+  if let Some(dir) = &thumbs {
+    println!("  thumbnails from {}", dir.display());
+  }
   let listener = TcpListener::bind(&cfg.addr).await?;
   println!("photo frame on http://{}", cfg.addr);
 
@@ -55,6 +73,7 @@ async fn main() -> io::Result<()> {
     seed,
     cfg.interval,
     cfg.pause,
+    thumbs.is_some(),
   )));
   {
     let gallery = gallery.clone();
@@ -69,7 +88,11 @@ async fn main() -> io::Result<()> {
   }
 
   while let Ok((stream, _)) = listener.accept().await {
-    tokio::spawn(handle_connection(stream, gallery.clone()));
+    tokio::spawn(handle_connection(
+      stream,
+      gallery.clone(),
+      thumbs.clone(),
+    ));
   }
   Ok(())
 }

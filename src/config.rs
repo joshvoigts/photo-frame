@@ -1,4 +1,8 @@
-use std::{env, path::PathBuf, time::Duration};
+use std::{
+  env,
+  path::{Path, PathBuf},
+  time::Duration,
+};
 
 /// Settings read once at startup. All of it comes from the environment,
 /// bar the address's optional command-line override, so the same binary
@@ -15,6 +19,18 @@ pub struct Config {
   /// photo root; the default is a dotfolder, which the scan skips, so
   /// a photo put away never walks back in.
   pub exclude: PathBuf,
+  /// Folder of small copies, served at `/thumbs/<path>`. A relative
+  /// value lives inside the photo root, and `photo-collect` keeps it as
+  /// a sibling of `final/` rather than inside it.
+  ///
+  /// Two things follow from the name, and the frame does both whether or
+  /// not anyone sets this. The scan never walks it — a thumbnail is not a
+  /// photograph, and the frame tells one by extension alone, so a root
+  /// above `final/` and `thumbs/` would otherwise page several hundred
+  /// small copies of every keeper past on the glass. And when the folder
+  /// exists its contents are served to a display, which is what lets the
+  /// wall fill tiles from a kilobyte instead of a megabyte.
+  pub thumbs: PathBuf,
   /// How long a photo stays up before the slideshow moves on. Sent to
   /// every display on connect as its starting point.
   pub interval: Duration,
@@ -39,6 +55,23 @@ fn renamed(get: impl Fn(&str) -> Option<String>) -> Option<String> {
   get("PHOTO_HIDDEN").map(|value| {
     format!("PHOTO_HIDDEN is now PHOTO_EXCLUDE; ignoring {value}")
   })
+}
+
+/// A folder named by the environment: taken as given when it is written
+/// as an absolute path, and hung inside the photo root otherwise, so a
+/// relative `PHOTO_EXCLUDE` or `PHOTO_THUMBS` travels with the drive.
+fn under(
+  root: &Path,
+  value: Option<String>,
+  default: &str,
+) -> PathBuf {
+  let path =
+    PathBuf::from(value.unwrap_or_else(|| default.to_string()));
+  if path.is_absolute() {
+    path
+  } else {
+    root.join(path)
+  }
 }
 
 impl Config {
@@ -74,20 +107,16 @@ impl Config {
     let root = PathBuf::from(
       get("PHOTO_ROOT").unwrap_or_else(|| "photos".to_string()),
     );
-    let exclude = {
-      let path = PathBuf::from(
-        get("PHOTO_EXCLUDE").unwrap_or_else(|| ".hidden".to_string()),
-      );
-      if path.is_absolute() {
-        path
-      } else {
-        root.join(path)
-      }
-    };
+    // Both of the folders the frame reaches for outside the plain walk
+    // follow the same rule: absolute when written that way, inside the
+    // root otherwise.
+    let exclude = under(&root, get("PHOTO_EXCLUDE"), ".hidden");
+    let thumbs = under(&root, get("PHOTO_THUMBS"), "thumbs");
     Config {
       addr,
       root,
       exclude,
+      thumbs,
       interval: Duration::from_secs(
         number("PHOTO_INTERVAL", 10).max(1),
       ),
@@ -136,6 +165,10 @@ mod tests {
     // Inside the tree, so a photo put away travels with the drive, and
     // a dotfolder, so the scan never picks it up again.
     assert_eq!(cfg.exclude, PathBuf::from("photos/.hidden"));
+    // Same rule for the thumbnails: a name of its own, inside the root,
+    // so an unconfigured frame still refuses to walk a `thumbs/` folder
+    // it happens to find in its tree.
+    assert_eq!(cfg.thumbs, PathBuf::from("photos/thumbs"));
     assert_eq!(cfg.interval, Duration::from_secs(10));
     assert_eq!(cfg.pause, Duration::from_secs(120));
     // Unset, so each run picks its own order.
@@ -145,17 +178,25 @@ mod tests {
   #[test]
   fn reads_overrides() {
     let cfg = parse(&[
-      ("PHOTO_ROOT", "/mnt/photos"),
+      ("PHOTO_ROOT", "/mnt/photos/final"),
       ("PHOTO_EXCLUDE", "away"),
+      // The photo-collect layout: the thumbnails are a sibling of the
+      // root rather than inside it, which only an absolute path says.
+      ("PHOTO_THUMBS", "/mnt/photos/thumbs"),
       ("PHOTO_INTERVAL", "3"),
       ("PHOTO_PAUSE", "30"),
       ("PHOTO_SEED", "42"),
     ]);
-    assert_eq!(cfg.root, PathBuf::from("/mnt/photos"));
+    assert_eq!(cfg.root, PathBuf::from("/mnt/photos/final"));
     assert_eq!(
       cfg.exclude,
-      PathBuf::from("/mnt/photos/away"),
+      PathBuf::from("/mnt/photos/final/away"),
       "a relative exclude folder lives inside the tree"
+    );
+    assert_eq!(
+      cfg.thumbs,
+      PathBuf::from("/mnt/photos/thumbs"),
+      "an absolute one stays where it was written"
     );
     assert_eq!(cfg.interval, Duration::from_secs(3));
     assert_eq!(cfg.pause, Duration::from_secs(30));

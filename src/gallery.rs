@@ -1,5 +1,5 @@
 use crate::library::Library;
-use crate::protocol::{self, Welcome};
+use crate::protocol::{self, Entry, Welcome};
 use futures_channel::mpsc::UnboundedSender;
 use std::{
   fs, io,
@@ -30,28 +30,37 @@ pub struct Gallery {
   library: Library,
   /// Where hide moves a photo: the frame's word for `exclude/`.
   exclude: PathBuf,
-  /// The house defaults a display starts from.
+  /// The house defaults a display starts from, and the listing it starts
+  /// ordering from. Kept whole rather than rebuilt per connection, so the
+  /// welcome a display is handed can never disagree with the photos on
+  /// offer — hide edits both in the same breath.
   welcome: Welcome,
   clients: Vec<UnboundedSender<Message>>,
 }
 
 impl Gallery {
-  /// The library arrives with its own count and the seed it was scanned
-  /// in, so the welcome a display is handed on connect can never
-  /// disagree with the photos on offer.
+  /// The library arrives already scanned, and the welcome is built from
+  /// that scan rather than from a count kept beside it, so what a display
+  /// is handed on connect cannot disagree with the photos on offer.
   pub fn new(
     library: Library,
     exclude: PathBuf,
     seed: u64,
     interval: Duration,
     pause: Duration,
+    thumbs: bool,
   ) -> Gallery {
     Gallery {
       welcome: Welcome {
-        total: library.len() as u32,
         seed,
         interval_ms: interval.as_millis() as u64,
         pause_ms: pause.as_millis() as u64,
+        thumbs,
+        photos: library
+          .listing()
+          .into_iter()
+          .map(|(id, name)| Entry { id, name })
+          .collect(),
       },
       library,
       exclude,
@@ -59,18 +68,12 @@ impl Gallery {
     }
   }
 
-  /// Path and name of the photo at `index`, or None when the index is
-  /// past the end — which happens whenever a hide lands between a
-  /// display asking and the server answering.
-  pub fn photo(&self, index: u32) -> Option<(PathBuf, String)> {
-    let index = index as usize;
-    if index >= self.library.len() {
-      return None;
-    }
-    Some((
-      self.library.path(index).to_path_buf(),
-      self.library.name(index),
-    ))
+  /// Path of the photo with this id, or None when no photo answers to it —
+  /// which is what a want for a photo that has just been hidden looks like,
+  /// and is answered by silence rather than by a wrong file.
+  pub fn photo(&self, id: u32) -> Option<PathBuf> {
+    let index = self.library.position_of(id)?;
+    Some(self.library.path(index).to_path_buf())
   }
 
   /// Hands a display its outbound channel and sends it the welcome.
@@ -92,16 +95,17 @@ impl Gallery {
     self.clients.push(tx);
   }
 
-  /// Moves the photo at `index` into the exclude folder and tells every
+  /// Moves the photo with this id into the exclude folder and tells every
   /// display. A failed move leaves the photo where it is and the
   /// displays untouched. On one filesystem the move is a metadata
   /// rename, so it is cheap enough to do here rather than add a round
   /// trip through a blocking task.
-  pub fn hide(&mut self, index: u32) {
-    let index = index as usize;
-    if index >= self.library.len() {
+  pub fn hide(&mut self, id: u32) {
+    let Some(index) = self.library.position_of(id) else {
+      // A double tap, or two displays hiding the same photo a moment apart:
+      // nothing is left to move and there is nothing to announce.
       return;
-    }
+    };
     let from = self.library.path(index).to_path_buf();
     let to = free_name(&self.exclude.join(self.library.name(index)));
     if let Err(err) = move_photo(&from, &to) {
@@ -110,15 +114,22 @@ impl Gallery {
     }
     debug!("hid {} as {}", from.display(), to.display());
     self.library.remove(index);
-    self.welcome.total = self.library.len() as u32;
-    self.removed(index as u32);
+    // And out of the listing, which is the count as well as the names, so a
+    // display joining after this is not handed a photo that no longer
+    // exists: its first want would go unanswered and its wall would carry a
+    // hole it has no way to account for.
+    self.welcome.photos.retain(|entry| entry.id != id);
+    self.removed(id);
   }
 
-  /// Tells every display that a photo left the library, so each can drop
-  /// what it holds and ask again. A socket that has gone away is dropped
+  /// Tells every display which photo left the library, so each can drop
+  /// that one entry and re-ask. A socket that has gone away is dropped
   /// on the way past.
-  fn removed(&mut self, index: u32) {
-    let msg = protocol::removed(index);
+  ///
+  /// It names the photo rather than the position it vacated, which is what
+  /// lets a display that has put the library in its own order find it there.
+  fn removed(&mut self, id: u32) {
+    let msg = protocol::removed(id);
     self
       .clients
       .retain(|tx| tx.unbounded_send(msg.clone()).is_ok());
@@ -187,7 +198,7 @@ mod tests {
       fs::write(dir.join(format!("{index}.jpg")), b"x").unwrap();
     }
     let library =
-      Library::scan(&dir, 0, &dir.join(".hidden")).unwrap();
+      Library::scan(&dir, 0, &[dir.join(".hidden")]).unwrap();
     let exclude = dir.join(".hidden");
     let gallery = Gallery::new(
       library,
@@ -195,6 +206,7 @@ mod tests {
       0,
       Duration::from_secs(10),
       Duration::from_secs(120),
+      false,
     );
     (gallery, dir)
   }
@@ -227,7 +239,15 @@ mod tests {
     let (mut gallery, dir) = gallery("join", 3);
     let (tx, mut rx) = unbounded();
     gallery.join(tx);
-    assert!(take_welcome(&mut rx).contains("\"total\":3"));
+    let welcome = take_welcome(&mut rx);
+    // The listing is how a display learns how big the library is, so all
+    // three photos have to be named in it.
+    for id in 0..3 {
+      assert!(
+        welcome.contains(&format!("\"i\":{id}")),
+        "the welcome hands over every photo: {welcome}"
+      );
+    }
     assert_eq!(gallery.clients.len(), 1);
     fs::remove_dir_all(&dir).unwrap();
   }
@@ -261,12 +281,24 @@ mod tests {
   }
 
   #[test]
-  fn a_photo_resolves_to_its_path_and_name() {
+  fn a_photo_resolves_from_its_id() {
     let (gallery, dir) = gallery("photo", 3);
-    let (path, name) = gallery.photo(1).unwrap();
+    let path = gallery.photo(1).unwrap();
     assert!(path.is_file());
-    assert_eq!(name, "1.jpg");
-    assert!(gallery.photo(3).is_none(), "past the end is nothing");
+    assert!(gallery.photo(3).is_none(), "no photo answers to 3");
+    // The name is not on this path any more: it went out in the listing.
+    let named: Vec<&str> = gallery
+      .welcome
+      .photos
+      .iter()
+      .filter(|entry| entry.id == 1)
+      .map(|entry| entry.name.as_str())
+      .collect();
+    assert_eq!(
+      named,
+      ["1.jpg"],
+      "the listing numbers the same photo"
+    );
     fs::remove_dir_all(&dir).unwrap();
   }
 
@@ -276,7 +308,7 @@ mod tests {
     let (tx, mut rx) = unbounded();
     gallery.join(tx);
     take_welcome(&mut rx);
-    let before = gallery.photo(0).unwrap().0;
+    let before = gallery.photo(0).unwrap();
     gallery.hide(0);
     assert_eq!(gallery.library.len(), 2);
     assert!(
@@ -285,13 +317,46 @@ mod tests {
       before.display()
     );
     assert_eq!(
-      gallery.welcome.total, 2,
+      gallery.welcome.photos.len(),
+      2,
       "a later join sees the new count"
+    );
+    assert!(
+      gallery.photo(0).is_none(),
+      "and not a listing naming a photo that is gone"
     );
     let msgs = drained(&mut rx);
     assert_eq!(msgs.len(), 1);
     assert!(text(&msgs[0]).contains("\"type\":\"removed\""));
-    assert!(text(&msgs[0]).contains("\"index\":0"));
+    assert!(text(&msgs[0]).contains("\"id\":0"));
+    fs::remove_dir_all(&dir).unwrap();
+  }
+
+  /// The reason the wire speaks ids at all. A display holds a handful of
+  /// decoded photos against their numbers; if hiding one renumbered the
+  /// rest, every one of those would silently name a different picture.
+  #[test]
+  fn a_hide_leaves_every_other_photo_its_number() {
+    let (mut gallery, dir) = gallery("numbers", 4);
+    let before: Vec<u32> = gallery
+      .welcome
+      .photos
+      .iter()
+      .map(|entry| entry.id)
+      .collect();
+    gallery.hide(1);
+    let after: Vec<u32> = gallery
+      .welcome
+      .photos
+      .iter()
+      .map(|entry| entry.id)
+      .collect();
+    assert_eq!(after, vec![0, 2, 3], "only the hidden number goes");
+    assert_ne!(before, after, "the listing did change, though");
+    // And the paths behind the surviving numbers are the same paths.
+    for id in after {
+      assert!(gallery.photo(id).unwrap().is_file());
+    }
     fs::remove_dir_all(&dir).unwrap();
   }
 

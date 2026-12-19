@@ -21,16 +21,30 @@ WorkingDirectory=%h/photo-frame
 # The argument is host:port; 0.0.0.0 so the display can reach it.
 ExecStart=%h/photo-frame/target/release/photo-frame 0.0.0.0:8124
 # Any setting from the README can go here. PHOTO_ROOT defaults to
-# "photos" inside the working directory.
+# "photos" inside the working directory and PHOTO_EXCLUDE to a .hidden
+# dotfolder inside that, which the scan never walks — so a photo put
+# away does not come back.
 #Environment=PHOTO_ROOT=/mnt/photos
-# PHOTO_EXCLUDE is where the hide button moves photos. Relative, it
-# lives inside PHOTO_ROOT; the default .hidden is a dotfolder, which
-# the scan never walks, so a photo put away does not come back.
-# With photo-collect, point it at that tool's exclude/ folder instead
-# and a hidden photo stays excluded. Absolute, and on the same
-# filesystem as PHOTO_ROOT: the hide is a rename, and a rename cannot
-# cross a mount point.
-#Environment=PHOTO_EXCLUDE=/mnt/photos/exclude
+#Environment=PHOTO_EXCLUDE=/mnt/photos/.hidden
+#
+# A photo-collect library keeps final/, exclude/ and thumbs/ side by
+# side, and the two settings that point at it look like this:
+#
+#   Environment=PHOTO_ROOT=/mnt/photos/final
+#   Environment=PHOTO_EXCLUDE=/mnt/photos/exclude
+#
+# PHOTO_EXCLUDE is absolute and on the same filesystem as the root,
+# because a hide is a rename and a rename cannot cross a mount point.
+# PHOTO_ROOT is final/ so that a name on the plate reads as a keeper
+# rather than as "final/keeper.jpg".
+#
+# The thumbnails need no line of their own: PHOTO_THUMBS defaults to a
+# folder called thumbs inside the root, and photo-frame never walks it,
+# so a small copy of a photo is never mistaken for a second photo. Name
+# it when the folder is somewhere else — a sibling of the root, say —
+# and the wall starts filling its tiles from a kilobyte instead of a
+# megabyte.
+#Environment=PHOTO_THUMBS=/mnt/photos/thumbs
 #Environment=PHOTO_INTERVAL=10
 #Environment=PHOTO_PAUSE=120
 #Environment=PHOTO_SEED=0

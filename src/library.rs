@@ -13,6 +13,20 @@ const EXTENSIONS: [&str; 5] = ["jpg", "jpeg", "png", "webp", "gif"];
 /// pointing at its own parent would otherwise recurse forever.
 const MAX_DEPTH: usize = 8;
 
+/// A photo and the number it answers to.
+///
+/// The number, not the position, is what a display speaks. Positions are the
+/// server's business — they are where a photo sits in the display order — and
+/// a display that reorders its own list of photos has no way to keep a
+/// position honest, while a hide moves every position after the gap anyway.
+/// So the wire says `id`, ids are handed out once at scan and never handed
+/// out again, and a photo keeps the same number for as long as the process
+/// that found it is running.
+pub struct Photo {
+  pub id: u32,
+  pub path: PathBuf,
+}
+
 /// The photo tree in display order.
 ///
 /// The order is deterministic but random-looking: each photo sits
@@ -22,20 +36,30 @@ const MAX_DEPTH: usize = 8;
 /// finds the photo that was showing, and adding a photo only inserts it:
 /// every other photo keeps its relative place. A seed drawn at startup
 /// gives each run a different order; `PHOTO_SEED` pins it.
+///
+/// That hashed order is only the *default*. Every photo's number and name go
+/// out in the welcome, so a display can put the library in its own order —
+/// oldest first, say — without the server holding an order per display or
+/// one display disturbing another. This side keeps one order and answers
+/// for it; the ordering is wherever the reading is.
 pub struct Library {
   root: PathBuf,
-  photos: Vec<PathBuf>,
+  photos: Vec<Photo>,
 }
 
 impl Library {
   /// Walks `root` for photos and sorts them into display order.
-  /// `exclude` is skipped even when it sits inside the tree under a name
-  /// that is not a dotfolder, so photos put away are never scanned back
-  /// in.
+  ///
+  /// Every folder in `skip` is left alone even when it sits inside the
+  /// tree under an ordinary name. Two different reasons end up in that
+  /// list: photos put away must never be scanned back in, and a folder of
+  /// thumbnails must never be mistaken for photographs — the only test a
+  /// file gets here is its extension, so a small copy of a keeper looks
+  /// exactly like a keeper.
   pub fn scan(
     root: &Path,
     seed: u64,
-    exclude: &Path,
+    skip: &[PathBuf],
   ) -> io::Result<Library> {
     if !root.is_dir() {
       return Err(Error::new(
@@ -44,7 +68,7 @@ impl Library {
       ));
     }
     let mut photos = Vec::new();
-    walk(root, 0, exclude, &mut photos);
+    walk(root, 0, skip, &mut photos);
     let mut keyed: Vec<(u64, PathBuf)> = photos
       .into_iter()
       .map(|path| {
@@ -59,7 +83,18 @@ impl Library {
     keyed.sort();
     Ok(Library {
       root: root.to_path_buf(),
-      photos: keyed.into_iter().map(|(_, path)| path).collect(),
+      // Numbered in display order, so the first photo of a fresh scan is 0.
+      // Nothing ever hands a number out twice: a hidden photo takes its
+      // number out of the world with it, which is what lets a display trust
+      // a number it has already cached to mean that photo and nothing else.
+      photos: keyed
+        .into_iter()
+        .enumerate()
+        .map(|(id, (_, path))| Photo {
+          id: id as u32,
+          path,
+        })
+        .collect(),
     })
   }
 
@@ -69,14 +104,14 @@ impl Library {
 
   /// Path of the photo at `index`, which the caller keeps in range.
   pub fn path(&self, index: usize) -> &Path {
-    &self.photos[index]
+    &self.photos[index].path
   }
 
   /// Path of the photo at `index` relative to the root, for showing on
   /// screen. The same spelling wherever the tree is mounted, and lossy
   /// because a photo with an odd name should still display.
   pub fn name(&self, index: usize) -> String {
-    let path = &self.photos[index];
+    let path = &self.photos[index].path;
     path
       .strip_prefix(&self.root)
       .unwrap_or(path)
@@ -84,9 +119,34 @@ impl Library {
       .into_owned()
   }
 
-  /// Drops the photo at `index`, which the caller keeps in range. The
-  /// position now holds the photo that followed it, and every later
-  /// photo shifts down one, so callers must not reuse cached positions.
+  /// Every photo, numbered and named, in display order.
+  ///
+  /// This goes out in the welcome, and it is the whole reason a display can
+  /// have its own order without the server having one per display: hand out
+  /// the list and let wherever the reading is happen do the sorting. Two
+  /// thousand photos is a hundred kilobytes of JSON once, on a local
+  /// network, and it buys a wall that knows what it is looking at and a sort
+  /// that never has to fetch a photo in order to name it.
+  pub fn listing(&self) -> Vec<(u32, String)> {
+    (0..self.photos.len())
+      .map(|index| (self.photos[index].id, self.name(index)))
+      .collect()
+  }
+
+  /// Where `id` sits in the display order, if it is in the library at all.
+  ///
+  /// A linear walk on purpose: it runs once per want against a couple of
+  /// thousand integer comparisons, and the file read that follows is five
+  /// orders of magnitude more work. A side table would answer faster and
+  /// would have to be rebuilt on every hide to stay truthful.
+  pub fn position_of(&self, id: u32) -> Option<usize> {
+    self.photos.iter().position(|photo| photo.id == id)
+  }
+
+  /// Drops the photo at `index`. The position now holds the photo that
+  /// followed it, and every later photo shifts down one, so callers must
+  /// not reuse cached positions — which is the whole reason the wire speaks
+  /// ids. A number belongs to a photo; a position belongs to an order.
   pub fn remove(&mut self, index: usize) {
     self.photos.remove(index);
   }
@@ -95,7 +155,7 @@ impl Library {
 fn walk(
   dir: &Path,
   depth: usize,
-  exclude: &Path,
+  skip: &[PathBuf],
   out: &mut Vec<PathBuf>,
 ) {
   if depth > MAX_DEPTH {
@@ -118,12 +178,12 @@ fn walk(
       continue;
     };
     if meta.is_dir() {
-      // Compared by canonical path so the spelling of PHOTO_ROOT and
-      // PHOTO_EXCLUDE does not matter.
-      if same_dir(&path, exclude) {
+      // Compared by canonical path so the spelling of the root, the
+      // exclude folder and the thumbnails does not matter.
+      if skip.iter().any(|gone| same_dir(&path, gone)) {
         continue;
       }
-      walk(&path, depth + 1, exclude, out);
+      walk(&path, depth + 1, skip, out);
     } else if meta.is_file() && is_photo(&path) {
       out.push(path);
     }
@@ -139,7 +199,10 @@ fn same_dir(a: &Path, b: &Path) -> bool {
   }
 }
 
-fn is_photo(path: &Path) -> bool {
+/// True for a file the frame will treat as a photograph. Shared with the
+/// `/thumbs/` route so a thumbnail is only handed out under an extension
+/// the scan would have taken in the first place.
+pub(crate) fn is_photo(path: &Path) -> bool {
   let Some(ext) = path.extension().and_then(|ext| ext.to_str())
   else {
     return false;
@@ -205,7 +268,7 @@ mod tests {
   /// Scans with an exclude folder no test has to create; the scan's own
   /// dotfolder rule covers it either way.
   fn scan(dir: &Path, seed: u64) -> io::Result<Library> {
-    Library::scan(dir, seed, &dir.join(".hidden"))
+    Library::scan(dir, seed, &[dir.join(".hidden")])
   }
 
   #[test]
@@ -248,13 +311,40 @@ mod tests {
     let dir = scratch("exclude");
     touch(&dir, "keep.jpg");
     touch(&dir, "away/put.jpg");
-    let library = Library::scan(&dir, 0, &dir.join("away")).unwrap();
+    let library =
+      Library::scan(&dir, 0, &[dir.join("away")]).unwrap();
     assert_eq!(
       library.len(),
       1,
       "an exclude folder is never a photo source"
     );
     assert_eq!(library.name(0), "keep.jpg");
+    fs::remove_dir_all(&dir).unwrap();
+  }
+
+  /// The other half of why a folder gets skipped: not put away, but not a
+  /// photograph either. A thumbnail carries the same extension as the
+  /// keeper it was made from, so a frame rooted above `final/` and
+  /// `thumbs/` would otherwise show both — and show the small one first
+  /// more often than not, since it is a third the bytes.
+  #[test]
+  fn a_folder_of_thumbnails_is_not_photos() {
+    let dir = scratch("thumbs");
+    touch(&dir, "final/keeper.jpg");
+    touch(&dir, "thumbs/keeper.jpg");
+    touch(&dir, "thumbs/trip/deep.jpg");
+    let library = Library::scan(
+      &dir,
+      0,
+      &[dir.join(".hidden"), dir.join("thumbs")],
+    )
+    .unwrap();
+    assert_eq!(
+      library.len(),
+      1,
+      "a small copy of a photo is not a second photo"
+    );
+    assert_eq!(library.name(0), "final/keeper.jpg");
     fs::remove_dir_all(&dir).unwrap();
   }
 
@@ -275,6 +365,51 @@ mod tests {
       .map(|(_, path)| path)
       .collect();
     assert_eq!(after, expected, "the photo after the gap moves up");
+    fs::remove_dir_all(&dir).unwrap();
+  }
+
+  /// The numbers a display keys everything off: handed out in display order,
+  /// one per photo, and gone for good when the photo is.
+  #[test]
+  fn every_photo_is_numbered_once_and_the_number_stays_its_own() {
+    let dir = scratch("ids");
+    for index in 0..5 {
+      touch(&dir, &format!("img{index}.jpg"));
+    }
+    let mut library = scan(&dir, 0).unwrap();
+    let listing = library.listing();
+    let ids: Vec<u32> = listing.iter().map(|(id, _)| *id).collect();
+    assert_eq!(ids, vec![0, 1, 2, 3, 4], "numbered in display order");
+    let before: Vec<String> =
+      listing.iter().map(|(_, name)| name.clone()).collect();
+    // Position and number answer for the same photo, which is the whole
+    // translation the server does on behalf of a display.
+    for (place, (id, name)) in listing.iter().enumerate() {
+      assert_eq!(&library.name(place), name);
+      assert_eq!(library.position_of(*id), Some(place));
+    }
+    library.remove(2);
+    assert_eq!(
+      library.position_of(2),
+      None,
+      "a number is not reissued to whoever moves up"
+    );
+    assert_eq!(library.position_of(3), Some(2), "positions do shift");
+    let after: Vec<String> = library
+      .listing()
+      .iter()
+      .map(|(_, name)| name.clone())
+      .collect();
+    let expected: Vec<String> = before
+      .iter()
+      .enumerate()
+      .filter(|(place, _)| *place != 2)
+      .map(|(_, name)| name.clone())
+      .collect();
+    assert_eq!(
+      after, expected,
+      "the rest stay in order under their own numbers"
+    );
     fs::remove_dir_all(&dir).unwrap();
   }
 
