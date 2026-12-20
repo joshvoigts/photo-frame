@@ -20,31 +20,27 @@ Type=simple
 WorkingDirectory=%h/photo-frame
 # The argument is host:port; 0.0.0.0 so the display can reach it.
 ExecStart=%h/photo-frame/target/release/photo-frame 0.0.0.0:8124
-# Any setting from the README can go here. PHOTO_ROOT defaults to
-# "photos" inside the working directory and PHOTO_EXCLUDE to a .hidden
-# dotfolder inside that, which the scan never walks — so a photo put
-# away does not come back.
-#Environment=PHOTO_ROOT=/mnt/photos
-#Environment=PHOTO_EXCLUDE=/mnt/photos/.hidden
+# Any setting from the README can go here. PHOTO_LIBRARY defaults to
+# "library" inside the working directory, so an unconfigured frame
+# looks for library/final, hides into library/exclude, and takes
+# small copies for the wall's tiles from library/thumbs.
 #
-# A photo-collect library keeps final/, exclude/ and thumbs/ side by
-# side, and the two settings that point at it look like this:
+# One line is the whole layout, because final/, exclude/ and thumbs/
+# are siblings and the frame derives them:
 #
-#   Environment=PHOTO_ROOT=/mnt/photos/final
-#   Environment=PHOTO_EXCLUDE=/mnt/photos/exclude
+#   Environment=PHOTO_LIBRARY=/mnt/photos
 #
-# PHOTO_EXCLUDE is absolute and on the same filesystem as the root,
-# because a hide is a rename and a rename cannot cross a mount point.
-# PHOTO_ROOT is final/ so that a name on the plate reads as a keeper
-# rather than as "final/keeper.jpg".
+# A photo-collect library is exactly that shape, so this is all it
+# needs: the keepers are read from final/, a hide lands in the exclude/
+# folder photo-collect reconciles, and the wall fills its tiles from
+# thumbs/ — a kilobyte per tile instead of a megabyte. Hiding is a
+# rename, and siblings are one filesystem unless exclude/ is itself
+# mounted over, which is the only way a hide can fail now.
 #
-# The thumbnails need no line of their own: PHOTO_THUMBS defaults to a
-# folder called thumbs inside the root, and photo-frame never walks it,
-# so a small copy of a photo is never mistaken for a second photo. Name
-# it when the folder is somewhere else — a sibling of the root, say —
-# and the wall starts filling its tiles from a kilobyte instead of a
-# megabyte.
-#Environment=PHOTO_THUMBS=/mnt/photos/thumbs
+# The old PHOTO_ROOT, PHOTO_EXCLUDE, PHOTO_THUMBS and PHOTO_HIDDEN
+# lines are retired, and a frame started with one of them refuses to
+# start, naming the variable and its value. Deleting the line is the
+# whole fix; there is no warning to miss in the journal.
 #Environment=PHOTO_INTERVAL=10
 #Environment=PHOTO_PAUSE=120
 #Environment=PHOTO_SEED=0

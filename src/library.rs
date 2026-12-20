@@ -50,17 +50,14 @@ pub struct Library {
 impl Library {
   /// Walks `root` for photos and sorts them into display order.
   ///
-  /// Every folder in `skip` is left alone even when it sits inside the
-  /// tree under an ordinary name. Two different reasons end up in that
-  /// list: photos put away must never be scanned back in, and a folder of
-  /// thumbnails must never be mistaken for photographs — the only test a
-  /// file gets here is its extension, so a small copy of a keeper looks
-  /// exactly like a keeper.
-  pub fn scan(
-    root: &Path,
-    seed: u64,
-    skip: &[PathBuf],
-  ) -> io::Result<Library> {
+  /// Dotfiles and dotfolders are left out, and so is everything this call is
+  /// not aimed at: a library's other folders are siblings of the keepers, and
+  /// [`crate::config::Config::root`] hands over the keeper folder alone. That
+  /// is the whole of the exclusion, and it is deliberate that nothing here
+  /// knows the names — a file gets one test, its extension, so a folder of
+  /// small copies and a folder of put-away photos are indistinguishable from
+  /// keepers once a walk is standing inside either.
+  pub fn scan(root: &Path, seed: u64) -> io::Result<Library> {
     if !root.is_dir() {
       return Err(Error::new(
         ErrorKind::NotFound,
@@ -68,7 +65,7 @@ impl Library {
       ));
     }
     let mut photos = Vec::new();
-    walk(root, 0, skip, &mut photos);
+    walk(root, 0, &mut photos);
     let mut keyed: Vec<(u64, PathBuf)> = photos
       .into_iter()
       .map(|path| {
@@ -152,12 +149,7 @@ impl Library {
   }
 }
 
-fn walk(
-  dir: &Path,
-  depth: usize,
-  skip: &[PathBuf],
-  out: &mut Vec<PathBuf>,
-) {
+fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
   if depth > MAX_DEPTH {
     return;
   }
@@ -167,8 +159,8 @@ fn walk(
     return;
   };
   for entry in entries.flatten() {
-    // Dotfiles and dotfolders are never photos: thumbnails, resource
-    // forks, sync metadata.
+    // Dotfiles and dotfolders are never photos: resource forks, sync
+    // metadata, and whatever a scanner or an editor left behind.
     if entry.file_name().to_string_lossy().starts_with('.') {
       continue;
     }
@@ -178,24 +170,10 @@ fn walk(
       continue;
     };
     if meta.is_dir() {
-      // Compared by canonical path so the spelling of the root, the
-      // exclude folder and the thumbnails does not matter.
-      if skip.iter().any(|gone| same_dir(&path, gone)) {
-        continue;
-      }
-      walk(&path, depth + 1, skip, out);
+      walk(&path, depth + 1, out);
     } else if meta.is_file() && is_photo(&path) {
       out.push(path);
     }
-  }
-}
-
-/// True when both paths name the same folder. Canonicalize where the
-/// filesystem allows it, and fall back to the spelling.
-fn same_dir(a: &Path, b: &Path) -> bool {
-  match (fs::canonicalize(a), fs::canonicalize(b)) {
-    (Ok(a), Ok(b)) => a == b,
-    _ => a == b,
   }
 }
 
@@ -265,10 +243,10 @@ mod tests {
       .collect()
   }
 
-  /// Scans with an exclude folder no test has to create; the scan's own
-  /// dotfolder rule covers it either way.
+  /// The keepers' folder is all a scan is ever handed, so the helper takes
+  /// the same one argument the frame does.
   fn scan(dir: &Path, seed: u64) -> io::Result<Library> {
-    Library::scan(dir, seed, &[dir.join(".hidden")])
+    Library::scan(dir, seed)
   }
 
   #[test]
@@ -306,45 +284,29 @@ mod tests {
     fs::remove_dir_all(&dir).unwrap();
   }
 
+  /// The layout is the entire exclusion, and this is the test that says so.
+  /// A library's three folders side by side, with the walk handed `final/`:
+  /// the cache of small copies and the photos put away are not candidates,
+  /// with nothing in this module knowing either name. A small copy ends in
+  /// `.jpg`, which is the only test a file gets here, so the guarantee is
+  /// worth holding down — the frame used to carry a name rule for it, and a
+  /// rule like that has to be right about every folder it meets.
   #[test]
-  fn the_exclude_folder_is_not_scanned_back_in() {
-    let dir = scratch("exclude");
-    touch(&dir, "keep.jpg");
-    touch(&dir, "away/put.jpg");
-    let library =
-      Library::scan(&dir, 0, &[dir.join("away")]).unwrap();
-    assert_eq!(
-      library.len(),
-      1,
-      "an exclude folder is never a photo source"
-    );
-    assert_eq!(library.name(0), "keep.jpg");
-    fs::remove_dir_all(&dir).unwrap();
-  }
-
-  /// The other half of why a folder gets skipped: not put away, but not a
-  /// photograph either. A thumbnail carries the same extension as the
-  /// keeper it was made from, so a frame rooted above `final/` and
-  /// `thumbs/` would otherwise show both — and show the small one first
-  /// more often than not, since it is a third the bytes.
-  #[test]
-  fn a_folder_of_thumbnails_is_not_photos() {
-    let dir = scratch("thumbs");
+  fn the_walk_only_sees_the_folder_it_is_handed() {
+    let dir = scratch("layout");
     touch(&dir, "final/keeper.jpg");
+    touch(&dir, "final/trip/deep.jpg");
     touch(&dir, "thumbs/keeper.jpg");
-    touch(&dir, "thumbs/trip/deep.jpg");
-    let library = Library::scan(
-      &dir,
-      0,
-      &[dir.join(".hidden"), dir.join("thumbs")],
-    )
-    .unwrap();
+    touch(&dir, "exclude/put.jpg");
+    let library = scan(&dir.join("final"), 0).unwrap();
+    let mut found: Vec<String> =
+      (0..library.len()).map(|i| library.name(i)).collect();
+    found.sort();
     assert_eq!(
-      library.len(),
-      1,
-      "a small copy of a photo is not a second photo"
+      found,
+      ["keeper.jpg", "trip/deep.jpg"],
+      "the keepers, named relative to them, and nothing else"
     );
-    assert_eq!(library.name(0), "final/keeper.jpg");
     fs::remove_dir_all(&dir).unwrap();
   }
 

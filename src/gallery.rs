@@ -197,9 +197,9 @@ mod tests {
     for index in 0..count {
       fs::write(dir.join(format!("{index}.jpg")), b"x").unwrap();
     }
-    let library =
-      Library::scan(&dir, 0, &[dir.join(".hidden")]).unwrap();
-    let exclude = dir.join(".hidden");
+    let library = Library::scan(&dir, 0).unwrap();
+    // A sibling of the keepers, which is where the layout puts them.
+    let exclude = dir.join("exclude");
     let gallery = Gallery::new(
       library,
       exclude.clone(),
