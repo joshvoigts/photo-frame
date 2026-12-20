@@ -1,0 +1,9 @@
+{
+  "name": "photo-frame",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Headless runs of the test pages in client/. Nothing here is built, bundled or served.",
+  "scripts": {
+    "test": "node test/pages.js"
+  }
+}

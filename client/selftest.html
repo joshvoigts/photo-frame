@@ -54,9 +54,15 @@
     var pass = 0;
     var fail = 0;
     var lines = [];
+    var logBox = document.getElementById('log');
 
+    // Written as it goes rather than once at the end, so a page that throws
+    // part-way down still shows how far it got — on the display, and under
+    // `pnpm test`, where the alternative is an empty report and no clue which
+    // check did the throwing.
     function note(line, bad) {
       lines.push('<span' + (bad ? ' class="fail-line"' : '') + '>' + line + '</span>');
+      logBox.innerHTML = lines.join('\n');
     }
 
     function check(name, got, want) {

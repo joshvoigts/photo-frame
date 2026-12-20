@@ -126,6 +126,17 @@ The cost is that the file's size is now the transfer cost. Holding a photo costs
 
 **The wall's arithmetic is tested the same way.** `client/walltest.html` loads `viewer.js` itself, with its clock, its animation frames and its socket switched off, and asserts on the wall's own state: which six photos a given place in the library puts on the wall, that every one of them is a photo the prefetch window asked for (the claim above, and the one that was quietly false at the ends of the library), that a tile is only chosen from a wall that has stopped moving, that a cell tap opens the photo drawn in it, how far two fingers have to travel before a pinch commits, and when the baked sheet is allowed to be repainted — including the one path that once moved the index without marking it stale, so a swipe followed by a pinch opened the wall on the six photos from before the swipe. It is a page for the same reason: these are the browser's globals, and the browser is an iPad that owns them. Open it at `http://<host>:8124/walltest.html`.
 
+**Both pages also run headlessly, under `pnpm test`.** `test/pages.js` gives a page what a browser gives it — a document, a canvas that accepts drawing and declines to draw, a monotonic clock, a socket that never opens — runs its `<script>` tags in the order the page lists them, and reads the report back off the page, so a failed check is a non-zero exit. Nothing is extracted, transformed or rebuilt, and there are no dependencies: `pnpm install` has nothing to install, and the server still serves the bytes in `client/` unchanged. That is worth being precise about, because a Node run is not the same run as the display's. It proves the arithmetic on every commit; it cannot prove that iOS 9.3 parses the file at all, nor that what the wall paints is what the wall means — the stub canvas accepts every drawing and remembers nothing. So the pages stay pages, and the display is still the last word.
+
+## Test
+
+```
+cargo test
+pnpm test
+```
+
+The first covers the server; the second runs `client/selftest.html` and `client/walltest.html` headlessly in Node — the pages themselves, given a stub document and a canvas that accepts drawing and remembers nothing. Neither needs dependencies, so neither has a build step. The pages still want opening on the display after a change to what they cover: Node cannot tell you that iOS 9.3 parses the file, or that the wall paints what it means.
+
 ## Layout
 
 - `src/main.rs` — config, scan, bind, accept loop
@@ -139,6 +150,8 @@ The cost is that the file's size is now the transfer cost. Holding a photo costs
 - `client/exif.js` — the EXIF block, read off the bytes a photo arrived as
 - `client/selftest.html` — that reader's tests, run in the browser that loads it
 - `client/walltest.html` — the wall of six's tests, run the same way
+- `test/pages.js` — both pages, run headlessly by `pnpm test`
+- `package.json` — that one script, and no dependencies
 - `example/photo-frame.service` — example systemd user unit
 
 ## Notes
@@ -149,7 +162,8 @@ The cost is that the file's size is now the transfer cost. Holding a photo costs
 - Photos are sent as they are. Size and quality are decided during ingestion, not here.
 - A hide moves the keeper and not its small copy. `thumbs/` belongs to `photo-collect`, which deliberately leaves a thumbnail of a photo that left `final/` alone, so `/thumbs/` goes on answering for a photo that has been put away until that folder is rebuilt. Nothing in the frame asks for it — a display draws from the listing, and the listing dropped it — so what remains is a file still reachable by its path on the local network rather than a photo still on the wall.
 - `client/` is plain ES5 with no build step and no dependencies: what the server serves is what is in the repo, so a change is on the glass after a reload. ES5 is not nostalgia — the display is an iPad 2 on iOS 9.3. The drawn icon is the one response that is not in the repo to reload, and the one served with a `max-age` instead of `no-store`.
-- After changing `client/exif.js`, open `http://<host>:8124/selftest.html` on the display and on a laptop. It is the only test that reader has, and the only one that runs on the browser it is written for.
-- After changing the wall in `client/viewer.js`, open `http://<host>:8124/walltest.html`. It asserts on the page's own state rather than on a copy of the rules, so it fails when the wall drifts from the prefetch window it is supposed to be made of — which is how the two faults in the wall sections above were found.
+- `pnpm` is here to run tests and for nothing else. `package.json` holds one script and no dependencies, so `pnpm install` installs nothing and no build step has crept in by the side door: `client/` is still served byte for byte. pnpm still makes an empty `node_modules` for itself, which is the only thing the `.gitignore` here is for. `cargo test` still covers the server, including that every page named in `static_route` is a file that exists.
+- After changing `client/exif.js`, run `pnpm test`, then open `http://<host>:8124/selftest.html` on the display. The headless run is the fast sweep over the reader's fixtures; the display is the only place its charset fallback and its walk of a multi-kilobyte value are actually exercised.
+- After changing the wall in `client/viewer.js`, run `pnpm test`, then open `http://<host>:8124/walltest.html` on the display. It asserts on the page's own state rather than on a copy of the rules, so it fails when the wall drifts from the prefetch window it is supposed to be made of — which is how the two faults in the wall sections above were found.
 - The wall opens under two fingers on a display you can touch, and under `Esc` on one you can't: Safari turns a trackpad pinch into page zoom rather than into touch events, so a laptop reaches the same wall from the keyboard and picks a cell with a click.
 - A page is served only if `static_route` in `src/ws.rs` names it, so a new file in `client/` is a 404 until it does. A test asserts every route names a file that exists, so the reverse mistake fails in `cargo test` instead of on the wall. The one folder reachable outside that allowlist is the library's `thumbs/`, and only under `/thumbs/`.
