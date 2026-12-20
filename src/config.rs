@@ -67,6 +67,12 @@ pub struct Config {
 /// over: it had to guess which of four values to trust and what a parent folder
 /// meant, and a printed guess at a path is a worse thing to hand an operator
 /// than the rule. Read the rule, delete the line.
+///
+/// A name that is present but empty trips it too, which is a decision rather
+/// than an accident. An empty value points at no folder, so it cannot hide a
+/// photo anywhere unchosen — but the line is the trap either way, and nobody
+/// reading the unit in a year can tell `PHOTO_ROOT=` from a path that used to
+/// sit there.
 const RETIRED: [&str; 4] = [
   "PHOTO_ROOT",
   "PHOTO_EXCLUDE",
@@ -294,21 +300,20 @@ mod tests {
     assert!(said.starts_with("PHOTO_THUMBS="), "{said}");
   }
 
-  /// A clean start is quiet, and the list is the policy: four names, only
-  /// these, each proven fatal above.
+  /// A clean start is quiet: a library, and nothing retired.
   #[test]
   fn a_start_with_no_retired_name_builds() {
     let cfg = parse(&[("PHOTO_LIBRARY", "/mnt/photos")]);
     assert_eq!(cfg.root(), PathBuf::from("/mnt/photos/final"));
-    assert_eq!(
-      RETIRED,
-      [
-        "PHOTO_ROOT",
-        "PHOTO_EXCLUDE",
-        "PHOTO_HIDDEN",
-        "PHOTO_THUMBS"
-      ]
-    );
+  }
+
+  /// The wall is about the line, not the value: a retired name with nothing
+  /// in it still stops the frame, because the next person to read the unit
+  /// cannot tell an empty one from an inert one.
+  #[test]
+  fn a_retired_name_with_no_value_still_stops_the_frame() {
+    let said = refused(&[("PHOTO_ROOT", "")]).to_string();
+    assert!(said.starts_with("PHOTO_ROOT= is retired"), "{said}");
   }
 
   #[test]

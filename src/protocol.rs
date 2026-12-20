@@ -26,12 +26,19 @@ pub struct Entry {
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct Welcome {
   /// The order this library was scanned in. A restart draws a new seed
-  /// and so a new order, which makes every position name a different
-  /// file; the client compares this against the one it holds and drops
-  /// what it has when they disagree. It is the only tell a restart needs:
-  /// the library is scanned once, and a hide removes a number rather than
-  /// passing one along, so the same seed means the same numbers mean the
-  /// same photos.
+  /// and so a new order, which makes every number name a different file;
+  /// a display compares this against the one it holds and drops what it
+  /// has when they disagree.
+  ///
+  /// It is not the whole tell, and this comment used to claim it was.
+  /// Numbers are handed out by position at scan, so a tree that gained a
+  /// photo renumbers every number after the insertion while a pinned
+  /// `PHOTO_SEED` leaves the seed identical — same seed, different photos.
+  /// The listing's names are the second tell: a display checks that every
+  /// number it already knows still names the file it knew. That check has
+  /// to be per number rather than one hash over the listing, because a
+  /// hide changes the listing too, and a reconnect after a hide somewhere
+  /// else is worth keeping the held bitmaps for.
   pub seed: u64,
   /// Milliseconds per slide, the house default.
   pub interval_ms: u64,

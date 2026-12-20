@@ -3,7 +3,7 @@ use crate::protocol::{self, parse_client_msg, ClientMsg};
 use futures_channel::mpsc::{unbounded, UnboundedSender};
 use futures_util::{future, pin_mut, StreamExt};
 use std::{
-  io,
+  io::{self, ErrorKind},
   path::{Path, PathBuf},
   sync::Arc,
 };
@@ -35,16 +35,39 @@ use tokio_tungstenite::WebSocketStream;
 ///
 /// It is still a ceiling rather than an unbounded queue, so a client
 /// asking for the whole library queues in its own read loop instead of
-/// filling memory with megabytes nobody is going to draw.
+/// filling memory with megabytes nobody is going to draw. Taking the
+/// permit in that loop is what makes the bound reach the socket, which is
+/// the only bound a client cannot grow: queueing wants as tasks instead
+/// would park a pending task per request and cap nothing but disk reads.
+///
+/// The price is a serial loop, so a `hide` that arrives behind a full
+/// window waits for one read to finish before it is seen. On a local disk
+/// that is milliseconds, and a hide a moment late is cheaper than the
+/// memory the other shape gives away.
 const IN_FLIGHT: usize = 7;
+
+/// What is in the repo is what lands on the glass after a reload, which is
+/// the whole development model of a page with no build step — so no page,
+/// photo or small copy may be answered out of a browser's cache.
+const NO_STORE: &str = "no-store";
+
+/// The drawn icon is the one response that is not in the repo to reload and
+/// is identical on every boot. It is encoded uncompressed — see
+/// `crate::icon` — so it is near enough a hundred kilobytes, more than the
+/// page that asks for it. An hour rather than a year, because the colours
+/// are constants someone edits and rebuilds, and a tile that took a year to
+/// change would make that look broken.
+const ICON_CACHE: &str = "max-age=3600";
 
 /// Routes one accepted connection: serve static files or upgrade to
 /// WebSocket. Every connection says who asked for what, so a display that
 /// shows nothing can be told apart from a display that never reached us.
 ///
 /// `thumbs` is the folder of small copies, or None when there is none —
-/// decided once at startup, so a request cannot ask for a folder of its
-/// own choosing.
+/// decided once at startup, so a request cannot ask for a folder of its own
+/// choosing. It arrives canonical for the same reason: the check that a
+/// small copy stays inside that folder needs the spelling the filesystem
+/// resolves to, once, rather than six tiles each working it out.
 pub async fn handle_connection(
   mut stream: TcpStream,
   gallery: Arc<Mutex<Gallery>>,
@@ -62,10 +85,8 @@ pub async fn handle_connection(
     }
   };
   match request_path(&head) {
-    Some(path) if eq_bytes(path, b"/ws") => {
-      println!("{peer} websocket open");
-      let _ = handle_ws(stream, &head[..], gallery).await;
-      println!("{peer} websocket closed");
+    Some(path) if path == b"/ws" => {
+      let _ = handle_ws(stream, &head[..], &peer, gallery).await;
     }
     Some(path) => {
       println!("{peer} {}", String::from_utf8_lossy(path));
@@ -122,38 +143,90 @@ async fn read_head(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
   Ok(head)
 }
 
+/// Upgrades one connection and then runs it. `peer` is for the log: a
+/// display that shows nothing has to be tellable from one that never
+/// reached the port, and a refusal has to be tellable from both.
 async fn handle_ws(
   mut stream: TcpStream,
   head: &[u8],
+  peer: &str,
   gallery: Arc<Mutex<Gallery>>,
 ) -> io::Result<()> {
-  match header_value(head, b"Sec-WebSocket-Key") {
-    None => {
-      // Not an upgrade request: answer with a plain 400 and close.
-      let mut resp = Vec::new();
-      resp.extend(
-        b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-      );
-      stream.write_all(&resp).await?;
-      stream.flush().await?;
-      return Ok(());
-    }
-    Some(key) => {
-      let accept = derive_accept_key(key);
-      let mut resp = Vec::new();
-      resp.extend(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: ");
-      resp.extend(accept.as_bytes());
-      resp.extend(b"\r\n\r\n");
-      stream.write_all(&resp).await?;
-      stream.flush().await?;
-    }
+  let Some(key) = header_value(head, b"Sec-WebSocket-Key") else {
+    // Not an upgrade request at all.
+    return reject(stream, "400 Bad Request").await;
+  };
+  if !origin_is_this_host(head) {
+    println!("{peer} refused: origin is not this host");
+    return reject(stream, "403 Forbidden").await;
   }
+  let accept = derive_accept_key(key);
+  let mut resp = Vec::new();
+  resp.extend(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: ");
+  resp.extend(accept.as_bytes());
+  resp.extend(b"\r\n\r\n");
+  stream.write_all(&resp).await?;
+  stream.flush().await?;
+  println!("{peer} websocket open");
 
   let ws =
     WebSocketStream::from_raw_socket(stream, Role::Server, None)
       .await;
   client_loop(ws, gallery).await;
+  println!("{peer} websocket closed");
   Ok(())
+}
+
+/// Answers a request that will not be upgraded, and closes.
+async fn reject(
+  mut stream: TcpStream,
+  status: &str,
+) -> io::Result<()> {
+  let head = format!(
+    "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+  );
+  stream.write_all(head.as_bytes()).await?;
+  stream.flush().await?;
+  Ok(())
+}
+
+/// True when the request either named no `Origin` or named this host.
+///
+/// Nothing along a websocket upgrade is same-origin: a browser will open
+/// `ws://192.0.2.7:8124/ws` from any page it likes, and the only thing a
+/// plain HTTP server can hold that request against is the `Origin` the
+/// browser insists on sending. So this is the one line that keeps a page
+/// somebody else opened — on a laptop across the room, on the same wifi —
+/// from driving a wall and hiding every photo on it.
+///
+/// It costs the displays nothing. Safari sends the address of the page it
+/// loaded, which is this host by definition, and a client that is not a
+/// browser sends no `Origin` to refuse at all.
+fn origin_is_this_host(head: &[u8]) -> bool {
+  // `Sec-WebSocket-Origin` is the name from the older draft; both mean the
+  // same thing and a browser sends one of them.
+  let Some(origin) = header_value(head, b"Origin")
+    .or_else(|| header_value(head, b"Sec-WebSocket-Origin"))
+  else {
+    return true;
+  };
+  // Nothing to compare against. A client that sends an `Origin` but no
+  // `Host` is not a browser, and HTTP/1.0 has no `Host` to insist on.
+  let Some(host) = header_value(head, b"Host") else {
+    return true;
+  };
+  // `http://frame.example:8124/` and `https://frame.example:8124` both reduce
+  // to the authority, which is what `Host` holds.
+  let scheme = match origin.windows(3).position(|part| part == b"://")
+  {
+    Some(at) => &origin[at + 3..],
+    None => origin,
+  };
+  let authority = match scheme.iter().position(|&byte| byte == b'/') {
+    Some(cut) => &scheme[..cut],
+    None => scheme,
+  };
+  eq_ignore_case_ascii(authority, host)
 }
 
 /// Runs the read/write loops for one connected display.
@@ -218,9 +291,8 @@ async fn want(
   let Some(path) = gallery.lock().await.photo(id) else {
     return;
   };
-  // Taking the permit here rather than spawning and counting is what
-  // makes the bound real: a client asking for more than it can use waits
-  // in its own read loop, instead of queueing whole photos in memory.
+  // The bound is `IN_FLIGHT`'s to explain; here it means this loop stops
+  // reading until one read is finished.
   let Ok(permit) = permits.clone().acquire_owned().await else {
     return;
   };
@@ -230,6 +302,14 @@ async fn want(
     match std::fs::read(&path) {
       Ok(bytes) => {
         let _ = tx.unbounded_send(protocol::frame(id, &bytes));
+      }
+      // Missing between the lookup and the read, which is what a hide
+      // landing mid-swipe looks like from here: the display asked for a
+      // photo, the photo went, and the drive is fine. A diagnostic then,
+      // not a fault — while any other error deserves a line even though
+      // the display sees exactly the same silence.
+      Err(err) if err.kind() == ErrorKind::NotFound => {
+        debug!("{} is not there to send", path.display());
       }
       Err(err) => {
         eprintln!("could not read {}: {err}", path.display())
@@ -246,12 +326,13 @@ async fn serve_static(
   // The icon is drawn rather than stored, so there is no file to read
   // for it. It is what iOS puts on the home screen; without one it
   // screenshots the page instead and letterboxes the result.
-  if eq_bytes(path, b"/icon.png") {
+  if path == b"/icon.png" {
     return write_http_response(
       stream,
       "200 OK",
       "image/png",
       crate::icon::png(),
+      ICON_CACHE,
     )
     .await;
   }
@@ -263,7 +344,8 @@ async fn serve_static(
   };
   match fs::read(file).await {
     Ok(body) => {
-      write_http_response(stream, "200 OK", ctype, &body).await
+      write_http_response(stream, "200 OK", ctype, &body, NO_STORE)
+        .await
     }
     Err(_) => serve_404(stream).await,
   }
@@ -295,29 +377,36 @@ async fn serve_thumb(
   };
   match fs::read(&path).await {
     Ok(body) => {
-      write_http_response(stream, "200 OK", image_type(&path), &body)
-        .await
+      write_http_response(
+        stream,
+        "200 OK",
+        image_type(&path),
+        &body,
+        NO_STORE,
+      )
+      .await
     }
     Err(_) => serve_404(stream).await,
   }
 }
 
 /// The file one thumbnail request resolves to, or None when it does not
-/// resolve to a picture inside the folder.
+/// resolve to a picture inside the folder. `root` arrives canonical, which
+/// is what makes the comparison below mean *inside*: `main` resolved the
+/// folder once, at startup, rather than leaving six tiles to each work out
+/// the same answer.
 ///
-/// Canonicalizing both ends is the check a name cannot make by itself. The
+/// Canonicalizing the target is the check a name cannot make by itself. The
 /// textual refusal of `..` stops a request that says it wants to climb, but
 /// a symbolic link — one file pointed at a picture elsewhere, or one folder
 /// pointed at a whole tree — reaches the same place without ever saying so.
 async fn thumb_path(root: &Path, name: &str) -> Option<PathBuf> {
-  let root = fs::canonicalize(root).await.ok()?;
   let path = root.join(name);
   if !crate::library::is_photo(&path) {
     return None;
   }
   let target = fs::canonicalize(&path).await.ok()?;
-  if !target.starts_with(&root) || !crate::library::is_photo(&target)
-  {
+  if !target.starts_with(root) || !crate::library::is_photo(&target) {
     return None;
   }
   Some(target)
@@ -424,26 +513,35 @@ fn static_route(path: &[u8]) -> Option<(&'static str, &'static str)> {
 }
 
 async fn serve_404(stream: &mut TcpStream) -> io::Result<()> {
-  write_http_response(stream, "404 Not Found", "text/plain", b"")
-    .await
+  write_http_response(
+    stream,
+    "404 Not Found",
+    "text/plain",
+    b"",
+    NO_STORE,
+  )
+  .await
 }
 
+/// One writer for every response.
+///
+/// The body goes out after the head rather than being copied into a buffer
+/// beside it, because a body here is a photograph: assembling the two is a
+/// multi-megabyte copy on the way out, and `Connection: close` means there
+/// is no pipelined response waiting behind it for the difference to matter.
 async fn write_http_response(
   stream: &mut TcpStream,
   status: &str,
   ctype: &str,
   body: &[u8],
+  cache: &str,
 ) -> io::Result<()> {
-  let mut resp = Vec::new();
-  resp.extend(
-    format!(
-      "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-      body.len(),
-    )
-    .as_bytes(),
+  let head = format!(
+    "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: {cache}\r\nConnection: close\r\n\r\n",
+    body.len(),
   );
-  resp.extend(body);
-  stream.write_all(&resp).await?;
+  stream.write_all(head.as_bytes()).await?;
+  stream.write_all(body).await?;
   stream.flush().await?;
   Ok(())
 }
@@ -542,30 +640,22 @@ fn trim(s: &[u8]) -> &[u8] {
   &s[start..end]
 }
 
-fn eq_bytes(a: &[u8], b: &[u8]) -> bool {
-  a.len() == b.len() && eq_ignore_case_ascii(a, b)
-}
-
+/// Case-insensitive over ASCII, which is the rule for header names and for
+/// the host inside an `Origin`. Paths are not folded anywhere:
+/// `request_path` hands on exactly what arrived and `static_route` matches
+/// it byte for byte, because that is what HTTP says a path is.
 fn eq_ignore_case_ascii(a: &[u8], b: &[u8]) -> bool {
   if a.len() != b.len() {
     return false;
   }
   let mut i = 0;
   while i < a.len() {
-    if lower(a[i]) != lower(b[i]) {
+    if !a[i].eq_ignore_ascii_case(&b[i]) {
       return false;
     }
     i += 1;
   }
   true
-}
-
-fn lower(byte: u8) -> u8 {
-  if (65..=90).contains(&byte) {
-    byte + 32
-  } else {
-    byte
-  }
 }
 
 #[cfg(test)]
@@ -579,6 +669,69 @@ mod tests {
     b"GET /viewer.js?v=2 HTTP/1.1\r\nHost: localhost:8124\r\n\r\n";
   const WS_QUERY_REQ: &[u8] =
     b"GET /ws?v=2 HTTP/1.1\r\nHost: localhost:8124\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+  /// An `Origin` with no `Host` to compare it against, which is a client
+  /// that is not a browser rather than one that is hiding.
+  const NO_HOST_ORIGIN: &[u8] = b"GET /ws HTTP/1.0\r\nOrigin: http://anywhere\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+
+  /// A websocket upgrade naming `Host: localhost:8124` plus whichever
+  /// headers a test is asking about, since which headers arrived is the
+  /// whole of what the origin tests are.
+  fn upgrade(extra: &[(&str, &str)]) -> Vec<u8> {
+    let mut head =
+      b"GET /ws HTTP/1.1\r\nHost: localhost:8124\r\n".to_vec();
+    for (name, value) in extra {
+      head.extend(format!("{name}: {value}\r\n").as_bytes());
+    }
+    head
+      .extend(b"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n");
+    head
+  }
+
+  /// A browser will open a websocket to any address on the network from any
+  /// page it likes, so the `Origin` it is obliged to send is the only thing
+  /// between a stranger's laptop on the same wifi and the hide button on
+  /// every photo. It costs the displays nothing: a frame's own page names
+  /// this host, and a client that is not a browser sends no `Origin` to
+  /// refuse at all.
+  #[test]
+  fn an_upgrade_is_answered_only_to_its_own_page() {
+    assert!(
+      origin_is_this_host(WS_REQ),
+      "no origin means nothing to refuse"
+    );
+    for here in [
+      "http://localhost:8124",
+      "http://localhost:8124/",
+      "HTTP://LOCALHOST:8124",
+      "https://localhost:8124",
+    ] {
+      assert!(
+        origin_is_this_host(&upgrade(&[("Origin", here)])),
+        "{here} is this host"
+      );
+    }
+    for elsewhere in [
+      "http://evil.example",
+      "http://localhost:9999",
+      "http://192.0.2.9:8124",
+    ] {
+      assert!(
+        !origin_is_this_host(&upgrade(&[("Origin", elsewhere)])),
+        "{elsewhere} is not this host, and a port is part of it"
+      );
+    }
+    assert!(
+      !origin_is_this_host(&upgrade(&[(
+        "Sec-WebSocket-Origin",
+        "http://evil.example",
+      )])),
+      "the name from the older draft counts too"
+    );
+    assert!(
+      origin_is_this_host(NO_HOST_ORIGIN),
+      "with no Host there is nothing to compare against"
+    );
+  }
 
   #[test]
   fn parses_ws_request_path() {
@@ -630,6 +783,11 @@ mod tests {
     // on its own names a directory, which is nothing to serve.
     assert_eq!(static_route(b"/thumbs"), None);
     assert_eq!(static_route(b"/thumbs/trip/beach.jpg"), None);
+    // And every route is matched byte for byte, so there is one rule for
+    // paths rather than one per branch: folding is reserved for header
+    // names. `/WS` used to upgrade while `/Index.html` 404'd.
+    assert_eq!(static_route(b"/Index.html"), None);
+    assert_eq!(static_route(b"/VIEWER.js"), None);
   }
 
   /// What `/thumbs/<name>` is willing to turn into a path: a plain
@@ -727,10 +885,13 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     let dir = scratch("thumb-link");
-    let root = dir.join("thumbs");
+    let thumbs = dir.join("thumbs");
     let outside = dir.join("outside");
-    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&thumbs).unwrap();
     std::fs::create_dir_all(&outside).unwrap();
+    // Canonical, because that is the spelling `main` hands down and the
+    // only one the containment check can mean anything against.
+    let root = std::fs::canonicalize(&thumbs).unwrap();
     touch(&root, "trip/keeper.jpg");
     let secret = outside.join("secret.jpg");
     touch(&outside, "secret.jpg");

@@ -56,15 +56,20 @@ async fn main() -> io::Result<()> {
   // wall that stays black with nothing on the glass to say why. The other
   // direction gets a line too, because it has a look of its own — a wall
   // whose tiles are full photos opens slower and says nothing about it.
-  let thumbs = match cfg.thumbs() {
-    there if there.is_dir() => {
+  // Canonical, so that the containment check behind `/thumbs/` compares
+  // against the spelling the filesystem itself resolves to, and works it
+  // out once rather than per small copy: a wall opening is six requests,
+  // and each would otherwise resolve the folder and then itself.
+  let wanted = cfg.thumbs();
+  let thumbs = match fs::canonicalize(&wanted) {
+    Ok(there) if there.is_dir() => {
       println!("  thumbnails from {}", there.display());
       Some(there)
     }
-    absent => {
+    _ => {
       println!(
         "  no thumbnails at {} — tiles draw the photos",
-        absent.display()
+        wanted.display()
       );
       None
     }

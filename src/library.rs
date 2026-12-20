@@ -151,6 +151,14 @@ impl Library {
 
 fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
   if depth > MAX_DEPTH {
+    // Only audible to someone looking for it, because the alternative is
+    // silence and the two failures look the same on the glass: a tree
+    // deeper than the cap loses the photos below it, which is
+    // indistinguishable from a drive that holds nothing.
+    debug!(
+      "{} is deeper than {MAX_DEPTH}; stopping here",
+      dir.display()
+    );
     return;
   }
   // An unreadable subfolder is skipped, not fatal: a photo tree should

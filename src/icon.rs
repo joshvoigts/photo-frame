@@ -12,7 +12,9 @@
 //! The encoder is the standard library and nothing else. A PNG is a
 //! handful of chunks around a zlib stream, and a zlib stream is allowed
 //! to hold its data uncompressed, which is what this does: the icon is
-//! a hundred kilobytes, and on a LAN that is not worth a dependency.
+//! a hundred kilobytes, and on a LAN that is not worth a dependency. The
+//! one cost of the shortcut is paid once an hour rather than once a look,
+//! which is what `ICON_CACHE` in `crate::ws` is for.
 
 use std::sync::{LazyLock, OnceLock};
 
