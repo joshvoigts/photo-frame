@@ -197,6 +197,34 @@ pub(crate) fn is_photo(path: &Path) -> bool {
   EXTENSIONS.contains(&ext.as_str())
 }
 
+/// Where a photograph's small copy lives, given the photograph's own name.
+///
+/// The keeper's path, with its extension replaced by `.jpg`. That is how
+/// `photo-collect` names the copies it writes, and the only mapping that
+/// survives a tree with subfolders: `trip/beach.png` has its copy at
+/// `trip/beach.jpg`, in the same place the hide button would put the keeper.
+///
+/// One function rather than a habit in two places, because making a copy and
+/// serving a copy have to agree on the name or the wall shows nothing and the
+/// log says nothing. A JPEG's copy is its keeper's own name — which is why the
+/// arrangement looks obvious until a PNG turns up.
+pub(crate) fn thumb_name(name: &str) -> String {
+  // The folder stays; only the extension changes. `Path` could do this too and
+  // would then hand back a separator for the host it ran on, which is not what
+  // a URL path or the layout on disk is made of.
+  let folder = name.rfind('/').map(|at| at + 1).unwrap_or(0);
+  let (folder, file) = name.split_at(folder);
+  match file.rfind('.') {
+    // A leading dot is part of the name, not an extension: `.keep` keeps its
+    // name and gains a `.jpg`, rather than becoming a file called `.jpg`.
+    Some(dot) if dot > 0 => format!("{folder}{}.jpg", &file[..dot]),
+    // A name with no extension would already have failed `is_photo`, and a
+    // strange file is better answered with itself than with something nobody
+    // asked for.
+    _ => name.to_string(),
+  }
+}
+
 /// A seed for the display order when none was configured.
 ///
 /// `RandomState` is seeded from the OS, so this differs every run: the

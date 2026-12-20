@@ -1,5 +1,6 @@
 use crate::gallery::Gallery;
 use crate::protocol::{self, parse_client_msg, ClientMsg};
+use crate::thumb::Demand;
 use futures_channel::mpsc::{unbounded, UnboundedSender};
 use futures_util::{future, pin_mut, StreamExt};
 use std::{
@@ -67,11 +68,17 @@ const ICON_CACHE: &str = "max-age=3600";
 /// decided once at startup, so a request cannot ask for a folder of its own
 /// choosing. It arrives canonical for the same reason: the check that a
 /// small copy stays inside that folder needs the spelling the filesystem
-/// resolves to, once, rather than six tiles each working it out.
+/// resolves to, once, rather than every tile request working it out again.
+///
+/// `demand` is how a connection tells the small-copy worker where its glass
+/// is: by asking for photographs, and by asking for small copies that turn out
+/// not to exist. Nothing else in the server learns what anyone is looking at,
+/// and nothing here waits on the worker.
 pub async fn handle_connection(
   mut stream: TcpStream,
   gallery: Arc<Mutex<Gallery>>,
   thumbs: Option<PathBuf>,
+  demand: Arc<Demand>,
 ) {
   let peer = match stream.peer_addr() {
     Ok(addr) => addr.to_string(),
@@ -86,11 +93,12 @@ pub async fn handle_connection(
   };
   match request_path(&head) {
     Some(path) if path == b"/ws" => {
-      let _ = handle_ws(stream, &head[..], &peer, gallery).await;
+      let _ =
+        handle_ws(stream, &head[..], &peer, gallery, demand).await;
     }
     Some(path) => {
       println!("{peer} {}", String::from_utf8_lossy(path));
-      let _ = serve_static(&mut stream, path, &thumbs).await;
+      let _ = serve_static(&mut stream, path, &thumbs, &demand).await;
     }
     None => {
       println!("{peer} unreadable request: {}", first_bytes(&head));
@@ -151,6 +159,7 @@ async fn handle_ws(
   head: &[u8],
   peer: &str,
   gallery: Arc<Mutex<Gallery>>,
+  demand: Arc<Demand>,
 ) -> io::Result<()> {
   let Some(key) = header_value(head, b"Sec-WebSocket-Key") else {
     // Not an upgrade request at all.
@@ -172,7 +181,7 @@ async fn handle_ws(
   let ws =
     WebSocketStream::from_raw_socket(stream, Role::Server, None)
       .await;
-  client_loop(ws, gallery).await;
+  client_loop(ws, gallery, demand).await;
   println!("{peer} websocket closed");
   Ok(())
 }
@@ -234,9 +243,13 @@ fn origin_is_this_host(head: &[u8]) -> bool {
 /// Everything a display asks for is answered from here: the server keeps
 /// no per-client state beyond the socket itself, so there is no slideshow
 /// task to route through and nothing to fall out of step.
+///
+/// Each want is also passed to `demand`. A photo being asked for is the one
+/// thing a display says about where it is, and it costs a subtraction to know.
 async fn client_loop(
   ws: WebSocketStream<TcpStream>,
   gallery: Arc<Mutex<Gallery>>,
+  demand: Arc<Demand>,
 ) {
   let (write, mut read) = ws.split();
   let (tx, rx) = unbounded::<Message>();
@@ -254,6 +267,10 @@ async fn client_loop(
       }
       match parse_client_msg(msg.to_text().unwrap_or_default()) {
         Some(ClientMsg::Want { id }) => {
+          // Where this display is: the photo it is showing, or one of the
+          // four it wants ready around it. The small-copy worker is the only
+          // reader, and it never blocks anything on the answer.
+          demand.look(id);
           want(&tx, &gallery, &permits, id).await;
         }
         Some(ClientMsg::Hide { id }) => {
@@ -322,6 +339,7 @@ async fn serve_static(
   stream: &mut TcpStream,
   path: &[u8],
   thumbs: &Option<PathBuf>,
+  demand: &Demand,
 ) -> io::Result<()> {
   // The icon is drawn rather than stored, so there is no file to read
   // for it. It is what iOS puts on the home screen; without one it
@@ -337,7 +355,7 @@ async fn serve_static(
     .await;
   }
   if let Some(relative) = path.strip_prefix(b"/thumbs/") {
-    return serve_thumb(stream, relative, thumbs).await;
+    return serve_thumb(stream, relative, thumbs, demand).await;
   }
   let Some((ctype, file)) = static_route(path) else {
     return serve_404(stream).await;
@@ -352,19 +370,32 @@ async fn serve_static(
 }
 
 /// One small copy of a photo, at the same path relative to the thumbnail
-/// folder that the photo has relative to the root. That is how
-/// `photo-collect` names them, and it is the only mapping that survives a
-/// tree with subfolders — the same relative path the hide button already
-/// preserves.
+/// folder that the photo has relative to the root, ending `.jpg`. That is how
+/// `photo-collect` names them, and it is [`crate::library::thumb_name`] — the
+/// same rule the generator writes under, because two places agreeing on a file
+/// name is the difference between a wall and a wall of holes. It is also the
+/// only mapping that survives a tree with subfolders: the same relative path
+/// the hide button already preserves.
+///
+/// The requested name is tried first and the `.jpg` name second, so a folder
+/// that really does hold `beach.png` still answers for itself, and only a
+/// photograph with no copy under its own name is looked for under the name the
+/// frame would have made.
 ///
 /// The request is never used as a path. It is decoded, split into parts, and
 /// any part that is empty or climbs out of the folder is refused; what is
 /// left then has to resolve to a file the scan would have called a
 /// photograph, inside that folder and nowhere else.
+///
+/// A copy that is not there is a 404 and nothing more — a tile cannot wait for
+/// a decode — but it is also noted as demand. That is the only way a wall,
+/// which asks for copies by name and never says it is a wall, can tell the
+/// generator where to work next.
 async fn serve_thumb(
   stream: &mut TcpStream,
   relative: &[u8],
   thumbs: &Option<PathBuf>,
+  demand: &Demand,
 ) -> io::Result<()> {
   let Some(dir) = thumbs else {
     return serve_404(stream).await;
@@ -372,7 +403,20 @@ async fn serve_thumb(
   let Some(name) = requested_name(relative) else {
     return serve_404(stream).await;
   };
-  let Some(path) = thumb_path(dir, &name).await else {
+  let mut path = thumb_path(dir, &name).await;
+  if path.is_none() {
+    // The `.jpg` name the frame would have written this copy under, for a
+    // keeper that is not a JPEG. Not tried when it is the name already tried,
+    // which it is for every JPEG — and a miss is the common case while a
+    // library is still being caught up, so the second resolve would be the
+    // whole cost of a refusal, paid per tile per rebake.
+    let other = crate::library::thumb_name(&name);
+    if other != name {
+      path = thumb_path(dir, &other).await;
+    }
+  }
+  let Some(path) = path else {
+    demand.looked_at(&name);
     return serve_404(stream).await;
   };
   match fs::read(&path).await {
@@ -393,8 +437,8 @@ async fn serve_thumb(
 /// The file one thumbnail request resolves to, or None when it does not
 /// resolve to a picture inside the folder. `root` arrives canonical, which
 /// is what makes the comparison below mean *inside*: `main` resolved the
-/// folder once, at startup, rather than leaving six tiles to each work out
-/// the same answer.
+/// folder once, at startup, rather than leaving every tile request to work
+/// out the same answer.
 ///
 /// Canonicalizing the target is the check a name cannot make by itself. The
 /// textual refusal of `..` stops a request that says it wants to climb, but

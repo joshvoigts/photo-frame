@@ -1,19 +1,23 @@
 #[macro_use]
 mod log;
 mod config;
+mod exif;
 mod gallery;
 mod icon;
 mod library;
 mod protocol;
+mod thumb;
 mod ws;
 
 use crate::config::Config;
 use crate::gallery::{Gallery, HEARTBEAT};
 use crate::library::{random_seed, Library};
+use crate::thumb::{Demand, Maker};
 use crate::ws::handle_connection;
 use std::{fs, io, sync::Arc};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
+use tokio::task;
 use tokio::time::{interval, MissedTickBehavior};
 
 /// One process serves both the page and the photos: browsers load
@@ -51,29 +55,48 @@ async fn main() -> io::Result<()> {
     cfg.interval, cfg.pause
   );
   println!("  hiding photos into {}", exclude.display());
-  // Small copies are only worth a display asking for when the folder is
-  // really there: a wall opens with six requests at once, and six 404s is a
-  // wall that stays black with nothing on the glass to say why. The other
-  // direction gets a line too, because it has a look of its own — a wall
-  // whose tiles are full photos opens slower and says nothing about it.
-  // Canonical, so that the containment check behind `/thumbs/` compares
-  // against the spelling the filesystem itself resolves to, and works it
-  // out once rather than per small copy: a wall opening is six requests,
-  // and each would otherwise resolve the folder and then itself.
+  // Small copies are what make a wall of the whole library worth opening, and
+  // there are two ways the folder gets filled: `photo-collect` writes it, or
+  // this frame does, on a background thread, at its own pace. So the folder is
+  // made if it is not there — the frame now writes in it, and a library with no
+  // cache beside it gets one rather than a wall with holes in it.
+  //
+  // A folder that cannot be created is a folder the frame will not write in,
+  // and that is what the absence below already means: displays are told there
+  // are no small copies and stop asking, which is quieter and truer than a
+  // screenful of 404s on a read-only mount.
+  //
+  // Canonical, so that the containment check behind `/thumbs/` compares against
+  // the spelling the filesystem itself resolves to, and works it out once rather
+  // than per small copy: a wall opening is a dozen requests, and each would
+  // otherwise resolve the folder and then itself.
   let wanted = cfg.thumbs();
-  let thumbs = match fs::canonicalize(&wanted) {
-    Ok(there) if there.is_dir() => {
-      println!("  thumbnails from {}", there.display());
-      Some(there)
-    }
-    _ => {
+  if !wanted.is_dir() {
+    if let Err(err) = fs::create_dir_all(&wanted) {
       println!(
-        "  no thumbnails at {} — tiles draw the photos",
+        "  no small copies: could not create {} — {err}",
         wanted.display()
       );
-      None
     }
+  }
+  let thumbs = match fs::canonicalize(&wanted) {
+    Ok(there) if there.is_dir() => Some(there),
+    _ => None,
   };
+  // The listing is taken before the library moves into the gallery. It is the
+  // same list a display is handed on connect, which is what lets the frame make
+  // a copy of a photograph under the only name anybody will ever ask for it by.
+  let listing = library.listing();
+  // Where the displays are looking, as far as the server can tell. Shared by
+  // every socket and by the worker; see `thumb::Demand`.
+  let demand = Demand::new(&listing);
+  match &thumbs {
+    Some(dir) => println!("  small copies in {}", dir.display()),
+    None => println!(
+      "  no small copies, and nowhere to write them — the wall fills only \
+       the photos a display is already holding"
+    ),
+  }
   let listener = TcpListener::bind(&cfg.addr).await?;
   println!("photo frame on http://{}", cfg.addr);
 
@@ -101,11 +124,58 @@ async fn main() -> io::Result<()> {
     });
   }
 
+  // The small-copy worker, if there is anywhere to write. See `src/thumb.rs`
+  // for why this exists and why it holds no queue.
+  if let Some(dir) = thumbs.clone() {
+    let gallery = gallery.clone();
+    let demand = demand.clone();
+    // Indexed by id, so the jobs can live behind an `Arc` and a sweep can be
+    // handed to a blocking thread for the price of a reference count — forty
+    // thousand cloned paths once an hour would be silly.
+    let jobs = Arc::new(thumb::jobs(&listing, &root, &dir));
+    tokio::spawn(async move {
+      let mut maker = Maker::new(jobs.clone(), demand);
+      loop {
+        // Which photographs still lack a copy. Off the event loop: this server
+        // runs its whole loop on one thread, and a stat per photograph inside
+        // it would stall every socket for the duration.
+        let scanned = jobs.clone();
+        match task::spawn_blocking(move || Maker::missing(&scanned))
+          .await
+        {
+          Ok(found) => {
+            println!(
+              "  {} photo(s) without a small copy",
+              found.len()
+            );
+            maker.reload(found);
+          }
+          Err(err) => {
+            eprintln!("could not check for small copies: {err}")
+          }
+        }
+        // `next` re-derives what is nearest on every call, so a wall that
+        // travels while this loop runs is followed without any further work.
+        while let Some(job) = maker.next() {
+          if let Some(id) = Maker::make(job).await {
+            // Only worth announcing once the bytes are on disk: the display's
+            // one reaction is to ask for the file again.
+            gallery.lock().await.small_copy(id);
+          }
+        }
+        // Nothing owed. One thing still reaches this line: a copy deleted
+        // outside the frame, by a rebuild or by somebody tidying the folder.
+        tokio::time::sleep(thumb::RESWEEP).await;
+      }
+    });
+  }
+
   while let Ok((stream, _)) = listener.accept().await {
     tokio::spawn(handle_connection(
       stream,
       gallery.clone(),
       thumbs.clone(),
+      demand.clone(),
     ));
   }
   Ok(())

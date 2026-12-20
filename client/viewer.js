@@ -49,12 +49,6 @@ var AHEAD = 3;
 // spends its first few hundred milliseconds on a wire and a decode with
 // the gap already open and black behind the photo being pulled.
 //
-// And two rather than one because the pinch opens a wall of six tiles,
-// and six is this window: the photo on the glass, two behind it, three
-// ahead. A wall made of what is already held is a wall that arrives
-// instantly, which is the whole reason the grid is six rather than a
-// scrolling thing that fetches as it goes.
-//
 // Both neighbours are wanted whichever way the glass happens to be
 // pointing: by the time a drag has locked to an axis there is no time
 // left to fetch anything, and a display that only asks for the photo it
@@ -101,19 +95,40 @@ var LEAD = 1.5;
 var INFO_FOR = 60 * 1000;
 
 // ---------------------------------------------------------------
-// The wall of six
+// The wall
 //
-// Pinching two fingers together pulls the glass out to a wall of the six
-// photos it already holds; spreading them puts one back. See `zoom`.
+// Pinching two fingers together pulls the glass out to a wall of the whole
+// library; spreading them puts a photo back. The wall is the order laid out
+// in a grid and scrolled through with a finger, the way the Photos app does
+// it, so it is a picture of the library rather than a picture of the handful
+// of photos this display happens to be holding. See `zoom`.
 // ---------------------------------------------------------------
 
-// Tiles on the wall: the prefetch window, which is the design rather than
-// a coincidence. Six reads as a wall where seven reads as a row with an
-// orphan, and deriving it from the window is what guarantees every tile is
-// a photo that is already decoded — so opening the wall costs no wire at
-// all, and neither does choosing one. Widen the window and the wall widens
-// with it; the tiles stay full-size either way.
-var TILES = BEHIND + 1 + AHEAD;
+// How hard it is to pull the wall past either end of the library. It moves,
+// because a wall that stops dead under a finger that has somewhere to go
+// feels broken, but it moves at a fraction of the finger so the end reads as
+// solid — and then it springs back.
+var SCROLL_SOFT = 0.35;
+
+// How long the wall coasts after a finger lets go, in milliseconds. The wall
+// is a long thing and a flick is meant to cover ground. The distance is
+// derived from this rather than the other way round: `easeOut` leaves its
+// first frame at three times its average speed, so throwing the wall
+// `speed * ms / 3` is what makes it leave the finger at exactly the speed the
+// finger was moving instead of lurching ahead of it.
+var SCROLL_MOMENTUM = 650;
+
+// How long a scroll nudged by a key or a wheel takes to land. Nothing left
+// it with a speed, so it eases rather than cutting.
+var SCROLL_NUDGE = 200;
+
+// How long a touch sample has to be separated from the last one to count as a
+// speed at all. Two events a few milliseconds apart say nothing about how fast
+// a hand was moving — the distance between them divided by a rounding error is
+// a huge number — and a scroll throws the wall a multiple of whatever speed it
+// is given, so one absurd sample is a wall thrown to the end of the library.
+// Sixty-hertz events clear this bar; a burst from the browser does not.
+var SAMPLE = 8;
 
 // How much further apart, or closer together, the two fingers have to
 // travel before they have covered the whole way between one photo and the
@@ -266,16 +281,25 @@ var zoom = 0;
 var pinch = null;
 // The wall travelling the rest of the way with no finger on it.
 var zooming = null;
-// The six photos baked into one canvas the size of the glass, and whether
-// what is in it is still true. Baked rather than drawn per frame for the
-// reason `scaleFor` exists: see `bake`.
+// The wall baked into one canvas the size of the glass, and whether what is
+// in it is still true. Baked rather than drawn per frame for the reason
+// `scaleFor` exists: see `bake`.
 var sheet = null;
 var sheetDirty = true;
-// The six cells the sheet was baked into, kept so a tap can be answered
-// with the same arithmetic that drew them.
+// The cells the sheet was baked into, kept so a tap can be answered with the
+// same arithmetic that drew them, and so `drawZoom` can find the cell a photo
+// is riding into.
 var sheetCells = [];
-// A finger resting on the glass in the wall, waiting to find out whether
-// it is a choice or a swipe.
+// How far up the wall has been scrolled, in CSS pixels, and how far it is
+// allowed to go. Zero is the first row. Like `zoom`, this is only ever one
+// number, and everything drawn off it — the sheet, the taps, the tiles
+// worth fetching — is derived.
+var wallScroll = 0;
+// The wall coasting to a stop with no finger on it.
+var wallGlide = null;
+// A finger resting on the glass in the wall. It starts as a choice waiting to
+// happen and becomes a scroll the moment it travels far enough, which is why
+// the two share one object rather than handing the finger between them.
 var tap = null;
 // When a hand last touched the wall, 0 while it is not on screen. The
 // idle hold counts from here.
@@ -347,10 +371,10 @@ function applySort(stayOn) {
   if (place[stayOn] !== undefined) view.index = place[stayOn];
   if (view.index >= order.length) view.index = 0;
   // With the index back in the new order the distance rule has a new answer,
-  // so this is the moment to apply it: after a sort the six tiles are six
-  // different photos, and the window the old order held is over the line.
-  // Trimming before the index is settled would throw away the photos about
-  // to be asked for, which is the opposite of the point.
+  // so this is the moment to apply it: the photos the old order put in the
+  // window are elsewhere now, and the ones the new order puts there have never
+  // been asked for. Trimming before the index is settled would throw away the
+  // photos about to be wanted, which is the opposite of the point.
   trim();
 }
 
@@ -391,6 +415,10 @@ function resize() {
   }
   // Setting the size resets the transform, so reapply it every time.
   g.setTransform(DPR, 0, 0, DPR, 0, 0);
+  // A shorter glass, or one with fewer rows now it is portrait, means the
+  // wall cannot be as far down the library as it was. Pull it back inside
+  // before anything reads `wallScroll` as a place that exists.
+  wallScroll = wallClamp(wallScroll);
   // The baked wall is the size of the glass it was baked for, and no
   // longer correct.
   invalidateSheet();
@@ -409,12 +437,26 @@ function paint() {
   if (z === 0) {
     drawPhoto();
   } else {
-    // Rebake only with nothing moving. A bake is six blits, and six blits
-    // in the middle of a pinch is exactly the frame cost this file goes
-    // out of its way to avoid everywhere else; a wall that fills in a
-    // moment after the fingers leave it is the cheap version of that, and
-    // it is the one that runs.
-    if (sheetDirty && !pinch && !zooming) bake();
+    // Rebake with nothing pinching, and not during it: a bake in the middle of
+    // the move it exists to make cheap is the pause you feel. With the fingers
+    // off the glass it is the frame that runs — which is what lets a wall that
+    // has been scrolled repaint, and a thumbnail that arrived late fill the
+    // tile it was asked for. A wall still coasting is rebaked every frame of
+    // itself rather than on the strength of a dirty flag set once at the start.
+    if (!pinch && !zooming && (sheetDirty || scrolling())) {
+      bake();
+      // And it hands back what it stopped looking at, in the same breath as
+      // the frame that decided what that was. Nothing else trims while the
+      // wall is up: the wall holds the slideshow, so the window never moves,
+      // so no full-size photo lands, so the one other `trim` in this file
+      // never runs — and the copy of every tile that ever scrolled past is
+      // held for the rest of the page's life, a decoded bitmap apiece. That
+      // the wall is the thing on the glass is what makes its own rows the
+      // rule: `z` is not 0 and nothing is in flight here, so `browsing()` is
+      // true and `trim` is handed the wall's cells rather than an empty list
+      // that exempts nobody.
+      trim();
+    }
     drawWall(z);
   }
   drawOverlays();
@@ -449,6 +491,11 @@ function drawPhoto() {
       if (!loaded) hint('Connecting\u2026');
       else if (count() === 0) hint('No photos');
       else if (stalled()) hint('No answer\u2026');
+      // Asked for and not there yet, with nothing else left to show. A tile
+      // tapped on the wall of a library this display has never looked at gets
+      // here on a cold start; normally the photograph that was up before the
+      // tap is still held, and stays up until the new one lands.
+      else if (waitingSince !== 0) hint('Loading\u2026');
       return;
     }
     drawSlide(shown, 0);
@@ -574,10 +621,9 @@ function easeOut(t) {
 // instead, not the canvas.
 function drawOverlays() {}
 
-// The hide button belongs to one photo. Over a wall of six there is no
-// single photo to hide, so the × goes away with the glass rather than
-// sitting there asking a question nothing can answer. Written only when
-// it changes, like the plate.
+// The hide button belongs to one photo. Over a wall there is no single photo
+// to hide, so the × goes away with the glass rather than sitting there asking
+// a question nothing can answer. Written only when it changes, like the plate.
 function renderChrome() {
   var off = browsing();
   if (hideButton.hidden !== off) hideButton.hidden = off;
@@ -776,13 +822,6 @@ function land() {
   slide = null;
   if (dir === 0) return;
   view.index = neighbour(view.index, dir);
-  // The wall is a picture of the window, so a swipe that moves the window
-  // has to say so like every other path that moves the index. Without this
-  // a swipe is the one change the sheet is never told about: `bake` runs
-  // when the sheet is dirty, the arrival that would have dirtied it is a
-  // photo already held, and the wall opens on the six photos from before
-  // the swipe with the outline still on the one the glass left behind.
-  invalidateSheet();
   view.changedAt = now();
   prefetch();
 }
@@ -813,12 +852,18 @@ function step() {
     // wall has no hold left to count.
     if (zoom === 0) touchedAt = 0;
   }
+  if (wallGlide && now() - wallGlide.at >= wallGlide.ms) {
+    wallScroll = wallGlide.to;
+    wallGlide = null;
+    invalidateSheet();
+  }
   paint();
   // A photo still travelling asks for the next frame itself. A finger on
   // the glass does not: it is repainted by the touchmove that moved it,
-  // and a drag held still costs nothing. A wall in flight is the same
-  // story as a photo in flight, and stops asking the moment it lands.
-  if (slide || zooming) requestPaint();
+  // and a drag held still costs nothing. A wall in flight — closing on a
+  // spread or coasting up the library — is the same story as a photo in
+  // flight, and stops asking the moment it lands.
+  if (slide || zooming || wallGlide) requestPaint();
 }
 
 // Moves the slideshow on by `delta` photos, with nothing moving: the
@@ -828,9 +873,6 @@ function step() {
 // animated.
 function advance(delta) {
   view.index = neighbour(view.index, delta);
-  // The wall marks which cell the slideshow is on, so a clock advance or a
-  // key press moves that mark too.
-  invalidateSheet();
   prefetch();
 }
 
@@ -838,9 +880,6 @@ function advance(delta) {
 // the wall keeps its own place.
 function page(delta) {
   if (count() === 0 || drag || slide) return;
-  // On the wall, paging by key is the outline moving from cell to cell:
-  // somebody is choosing, so the wall's own idle hold counts from here.
-  if (browsing()) touchedAt = now();
   advance(delta);
   hold();
   // Ask at once rather than at the next tick, so the photo is the first
@@ -872,19 +911,18 @@ function release(dx, vx) {
 }
 
 // ---------------------------------------------------------------
-// The wall of six
+// The wall, and the pinch that opens it
 //
-// One number, exactly like the pull: `zoom` is 0 on a single photo and 1
-// on a wall of the six this display is holding, and everything else is
-// derived from it. Pinching the fingers together raises it, spreading
-// them lowers it, and a release past halfway hands it the rest of the way
-// on an ease.
+// One number, exactly like the pull: `zoom` is 0 on a single photo and 1 on
+// the wall, and everything else is derived from it. Pinching the fingers
+// together raises it, spreading them lowers it, and a release past halfway
+// hands it the rest of the way on an ease.
 //
-// The wall is drawn as one canvas, baked once, and the photo the pinch
-// started from rides on top of it between its own cell and the full
-// glass. So the two ends of the animation are the two stills the viewer
-// already knows — a photo, and a wall it is sitting in — and everything
-// in between is one unscaled blit plus one photo moving.
+// The wall is drawn as one canvas, baked once, and the photo the pinch started
+// from rides on top of it between its own cell and the full glass. So the two
+// ends of the animation are the two stills the viewer already knows — a photo,
+// and a wall it is sitting in — and everything in between is one unscaled blit
+// plus one photo moving.
 // ---------------------------------------------------------------
 
 // Any part of the pinch, at rest or in flight. Paging and the wall are
@@ -893,10 +931,19 @@ function browsing() {
   return zoom !== 0 || pinch !== null || zooming !== null;
 }
 
-// The wall, settled, with no finger on it: the only moment a tap on a
-// cell means anything.
+// The wall, settled, with no finger on it and nothing it is still coasting
+// towards: the only moment a tap on a cell means anything. A wall sliding up
+// the library under a flick is the same wall, but the cell under a finger one
+// frame is not the cell under it the next.
 function atWall() {
-  return zoom === 1 && !pinch && !zooming;
+  return zoom === 1 && !pinch && !zooming && !scrolling();
+}
+
+// Whether anything is moving the wall: a finger on it, or a coast it is on
+// after the finger has gone. The wall is the whole library, so it can be
+// moving with `zoom` settled at 1 and no pinch anywhere near it.
+function scrolling() {
+  return (tap !== null && tap.drag) || wallGlide !== null;
 }
 
 // Where the pinch is right now: the fingers' own while they are down, the
@@ -924,11 +971,16 @@ function zoomTo(to, from) {
 }
 
 // The wall without a pinch, for a device with no second finger: a keyboard
-// opening it and a mouse choosing from it. Same six photos, same bake at
-// rest, same ease in — the gesture is only one of the drivers of `zoom`.
+// opening it and a mouse choosing from it. Same wall, same bake at rest, same
+// ease in — the gesture is only one of the drivers of `zoom`.
 function openWall() {
   if (count() === 0) return;
   setInfo(false);
+  // The wall opens on the photo the glass was showing, wherever in the
+  // library that leaves it: a wall that always came back to the first row
+  // would strand the photograph somebody had just been looking at, and leave
+  // `drawZoom` with no cell to fly it into.
+  showCurrent();
   if (sheetDirty) bake();
   touchedAt = now();
   zoomTo(1);
@@ -940,13 +992,18 @@ function openWall() {
 // one that was up when the wall opened, and a tap on the cell it chose.
 function closeWall() {
   hold();
+  // A wall closing on a spread stops scrolling where it is: the next time it
+  // opens it opens on the same part of the library, and a coast that outlived
+  // the wall would be moving a sheet nobody can see.
+  catchScroll();
   zoomTo(0);
 }
 
 // Drop every hand off the glass: a pull, a travel, a pinch, a wall.
-// Anything in flight belongs to a library that has just changed under it,
-// and a wall baked from six photos whose positions have moved is a wall of
-// six wrong photos.
+// Anything in flight belongs to a library that has just changed under it, and
+// a wall baked from photos whose positions have moved is a wall of wrong
+// photos — including where it was scrolled to, which the new order has no
+// reason to want.
 function dropGestures() {
   drag = null;
   slide = null;
@@ -954,30 +1011,21 @@ function dropGestures() {
   tap = null;
   zooming = null;
   zoom = 0;
+  wallGlide = null;
+  wallScroll = 0;
   touchedAt = 0;
   invalidateSheet();
 }
 
-// The six photos the wall is made of: this one, the two before it and the
-// three after — the prefetch window and nothing else, which is the point.
-// The same `neighbour` paging walks, so the two cannot drift apart: at the
-// ends of the library the wall wraps the way a swipe does, and every tile is
-// a photo `prefetch` has already asked for and `trim` has no reason to drop.
-// Clamping the run instead would put two tiles on the wall that nothing ever
-// asked for — black, and closed to a tap, for as long as the display sat on
-// the first photo or the last. Nothing repeats, because the count is capped
-// at the size of the library: a seam is what wraps buys, not a duplicate.
-// Ids rather than places, because the cells, the taps and the cache all speak
-// ids.
-function tiles() {
-  var list = [];
-  if (count() === 0) return list;
-  var n = Math.min(TILES, count());
-  for (var i = 0; i < n; i++) {
-    list.push(at(neighbour(view.index, i - BEHIND)));
-  }
-  return list;
-}
+// ---------------------------------------------------------------
+// The wall's geometry, and the one number it scrolls by
+//
+// The wall is the whole order laid out in rows and scrolled through, so
+// almost nothing about it is stored. `wallScroll` is the only new number, and
+// the tiles, their cells, the taps and the copies worth fetching all fall out
+// of it. Which is what a wall over forty thousand photographs needs to cost:
+// the rows on screen, and nothing else.
+// ---------------------------------------------------------------
 
 // How much of the bottom of the wall belongs to the sort word. It is the
 // only chrome the wall carries, and it is a tap target rather than a label,
@@ -986,27 +1034,195 @@ function stripH() {
   return Math.max(34, Math.round(H * 0.07));
 }
 
-// Three across in landscape, two in portrait, so a tile is close to square
-// either way and the wall is one screen with nothing to scroll. The old glass
-// gets 341×384 tiles in landscape, which is where the size comes from: big
-// enough to tell two holiday snapshots apart at arm's length, small enough
-// that six fit without asking the server for anything.
-function cells(list) {
-  var cols = W >= H ? 3 : 2;
-  var rows = Math.ceil(list.length / cols);
-  var pad = Math.max(4, Math.round(Math.min(W, H) * 0.012));
-  var box = H - stripH();
-  var cw = (W - pad * (cols + 1)) / cols;
-  var ch = (box - pad * (rows + 1)) / rows;
+// How much wall the glass has to show: two whole rows, and a quarter of the
+// row after them. The quarter is not decoration. A wall whose last visible
+// row ends exactly at the sort strip looks like a wall that stops there, and
+// the half tile is the thing that tells a person to drag.
+var WALL_ROWS = 2.25;
+
+// Everything the wall is laid out inside: the glass, above the strip.
+function wallBox() {
+  return Math.max(1, H - stripH());
+}
+
+// At least this many across, which is what keeps a phone portrait from
+// showing one enormous tile. A wider glass earns more columns from
+// `wallCols`, not a bigger tile.
+function wallMinCols() {
+  return W >= H ? 3 : 2;
+}
+
+function wallPad() {
+  return Math.max(4, Math.round(Math.min(W, H) * 0.012));
+}
+
+// A tile is square, and small enough that two rows and a hint of a third
+// stand on the glass. Sizing by the columns alone — the first scrolling
+// wall's mistake — leaves a 1920x1080 display with tiles 623px tall, so one
+// row and a half is all the wall it ever shows: the height has to be a
+// partner in the arithmetic, not left over from it.
+function wallTile() {
+  var pad = wallPad();
+  return Math.max(1, Math.min(
+    (W - pad * (wallMinCols() + 1)) / wallMinCols(),
+    (wallBox() - pad * (WALL_ROWS + 1)) / WALL_ROWS
+  ));
+}
+
+// As many of those tiles as the glass will take, and never fewer than
+// `wallMinCols`. A wide monitor is two rows of five across rather than two
+// rows of three with a gutter down one side.
+function wallCols() {
+  var pad = wallPad();
+  return Math.max(
+    wallMinCols(),
+    Math.floor((W + pad) / (wallTile() + pad))
+  );
+}
+
+// The gap at the edges and between the columns: the pad, widened to spend
+// whatever width the height rule left over rather than parking it on the
+// right. Where the columns decide the tile this is `wallPad()` to the pixel,
+// so a glass that is narrow for its height is laid out exactly as before.
+function wallGap() {
+  return (W - wallCols() * wallTile()) / (wallCols() + 1);
+}
+
+// The distance from one row's top to the next, and one column's left to the
+// next. Equal only on a glass that is narrow for its height.
+function wallStep() {
+  return wallTile() + wallPad();
+}
+
+function wallStepX() {
+  return wallTile() + wallGap();
+}
+
+// How far down the wall goes: every row the order needs, with a pad above the
+// first and below the last.
+function wallHeight() {
+  var rows = Math.ceil(count() / wallCols());
+  return wallPad() + rows * wallStep();
+}
+
+// The far end of `wallScroll`. Zero once the wall fits, which is what turns a
+// short library back into a wall with nothing to scroll rather than one that
+// stretches under a finger for no reason.
+function wallMax() {
+  return Math.max(0, wallHeight() - wallBox());
+}
+
+// A scroll pulled back inside the wall.
+function wallClamp(y) {
+  return clamp(y, 0, wallMax());
+}
+
+// Where the wall is right now: the finger's own while it is dragging, the
+// coast's while it runs, and the settled number otherwise. One reading, like
+// `zoomNow`, so the sheet, the taps and the tiles worth asking for cannot
+// disagree about where the wall is.
+function scrollNow() {
+  if (tap && tap.drag) return tap.scroll;
+  if (!wallGlide) return wallScroll;
+  var t = (now() - wallGlide.at) / wallGlide.ms;
+  if (t >= 1) return wallGlide.to;
+  return wallGlide.from + (wallGlide.to - wallGlide.from) * easeOut(t);
+}
+
+// Lets go of whatever the wall was doing: a coast, or a drag that a second
+// finger has just interrupted. The wall stops where it actually is and is
+// pulled back inside the library, because a wall left hanging past an end has
+// no honest position for a bake to be made from — and because a drag nobody is
+// holding any more would otherwise go on being the wall's position. The same
+// courtesy a finger landing mid-travel pays a photo: pick it up where it is,
+// not where it was heading.
+function catchScroll() {
+  if (tap) {
+    if (tap.drag) wallScroll = tap.scroll;
+    tap = null;
+  }
+  if (wallGlide) {
+    wallScroll = scrollNow();
+    wallGlide = null;
+  }
+  wallScroll = wallClamp(wallScroll);
+  invalidateSheet();
+}
+
+// Sends the wall to `to`, starting from `from`. `ms` is how long it takes:
+// nothing left a key or a wheel with a speed, so they take the flat nudge and
+// only a released finger computes its own. As with `zoomTo`, the starting
+// point is the wall's own position rather than the settled number, so
+// something grabbing a coast mid-flight takes it where it actually is.
+function scrollWall(from, to, ms) {
+  wallScroll = from;
+  if (from === to) return;
+  wallGlide = { from: from, to: to, at: now(), ms: ms };
+  invalidateSheet();
+  requestPaint();
+}
+
+// Brings the photo on the glass into the wall, and only if it is not already
+// there. A wall opened after somebody scrolled it away would otherwise show a
+// grid with nothing in it that they were just looking at, and `drawZoom` would
+// have no cell to fly the photo into — which is the difference between the wall
+// opening onto the photograph and opening onto a grid that has moved on without
+// it. But a wall that recentres every time it opens is a wall nobody can leave
+// scrolled, so a photo already on the glass leaves the wall exactly where it
+// was.
+function showCurrent() {
+  if (count() === 0) return;
+  var rows = Math.ceil(count() / wallCols());
+  var row = Math.min(Math.floor(view.index / wallCols()), rows - 1);
+  var top = wallPad() + row * wallStep();
+  var bottom = top + wallTile();
+  var y = wallScroll;
+  if (bottom - y <= wallBox() && top - y >= 0) return;
+  // Centred where there is room to centre it, and otherwise no further than
+  // the ends of the library allow.
+  y = top - (wallBox() - wallTile()) / 2;
+  wallScroll = wallClamp(y);
+  invalidateSheet();
+}
+
+// The tiles on the wall right now: the rows `scrollNow` has on the glass,
+// plus one row above and below. That band is the whole of the wall's ambition
+// — a row outside it is not drawn, not tapped and not fetched, which is what
+// a wall over forty thousand photographs costs a few kilobytes instead of
+// forty thousand. The slack row either side is so a wall mid-flick has tiles
+// to scroll into rather than a black band chasing the last one drawn.
+//
+// Screen coordinates, including the scroll: a cell's `y` is where it is on
+// the glass this instant, which is the same arithmetic a tap is answered with.
+function cells() {
   var out = [];
-  for (var i = 0; i < list.length; i++) {
-    out.push({
-      id: list[i],
-      x: pad + (i % cols) * (cw + pad),
-      y: pad + Math.floor(i / cols) * (ch + pad),
-      w: cw,
-      h: ch,
-    });
+  var cols = wallCols();
+  if (count() === 0) return out;
+  var pad = wallPad();
+  var gap = wallGap();
+  var tile = wallTile();
+  var step = wallStep();
+  var stepX = wallStepX();
+  var box = wallBox();
+  var y = scrollNow();
+  var rows = Math.ceil(count() / cols);
+  var first = clamp(Math.floor((y - pad - tile) / step), 0, rows - 1);
+  var last = clamp(Math.ceil((y + box - pad) / step), 0, rows - 1);
+  for (var r = first; r <= last; r++) {
+    var top = pad + r * step - y;
+    if (top >= box || top + tile <= 0) continue;
+    for (var c = 0; c < cols; c++) {
+      var i = r * cols + c;
+      if (i >= count()) break;
+      out.push({
+        id: at(i),
+        i: i,
+        x: gap + c * stepX,
+        y: top,
+        w: tile,
+        h: tile,
+      });
+    }
   }
   return out;
 }
@@ -1045,65 +1261,68 @@ function askThumb(id) {
   photo.src = thumbUrl(name);
 }
 
-// The six photos baked into one canvas the size of the glass.
+// The wall baked into one canvas the size of the glass.
 //
-// Same trade `scaleFor` makes, for the same reason: a pinch is an
-// animation, and an animation may not lay out and resample six photos on
-// every frame of itself. Baking spends those six blits once, at the
-// moment the second finger lands — the glass is at rest then, which is
-// the only moment this file is willing to pay in — and every frame after
-// costs the one blit `drawWall` makes of a bitmap that is already the
-// size it is being drawn at.
+// Same trade `scaleFor` makes, for the same reason: a pinch is an animation,
+// and an animation may not lay out and resample a screenful of photographs on
+// every frame of itself. Baking spends those blits once, at a moment the glass
+// is at rest, and every frame after costs the one blit `drawWall` makes of a
+// bitmap that is already the size it is being drawn at.
 //
-// Photograph names are deliberately not in here: the wall is photographs,
-// and the name of the one you are on is what the plate is for. The one word
-// it does carry is the sort, at the bottom. A photo that has not arrived is
-// black until the next bake, which happens as soon as the fingers leave the
-// glass.
+// It is rebaked whenever the wall is the thing on the glass and nothing is
+// moving it, which is how a thumbnail that arrives late finds its tile: the
+// frame after the one that painted it black. During a pinch it is left alone
+// — the wall is mid-travel, and a bake in the middle of the move it is meant
+// to make cheap is the pause you feel.
+//
+// Photograph names are deliberately not in here: the wall is photographs, and
+// the name of the one you are on is what the plate is for. The one word it
+// does carry is the sort, along the bottom. A photo whose small copy has not
+// arrived is black until the next bake.
 function bake() {
-  var list = tiles();
-  sheetCells = cells(list);
+  sheetCells = cells();
   if (!sheet) sheet = document.createElement('canvas');
-  sheet.width = Math.max(1, Math.round(W * DPR));
-  sheet.height = Math.max(1, Math.round(H * DPR));
+  // Only resized when it has actually changed. Setting a canvas's size
+  // throws its backing store away and allocates another, and a scrolled wall
+  // bakes on every frame of itself — which is the one thing the size cannot
+  // change underneath.
+  var backingWidth = Math.max(1, Math.round(W * DPR));
+  var backingHeight = Math.max(1, Math.round(H * DPR));
+  if (sheet.width !== backingWidth || sheet.height !== backingHeight) {
+    sheet.width = backingWidth;
+    sheet.height = backingHeight;
+  }
   var sg = sheet.getContext('2d');
   sg.setTransform(DPR, 0, 0, DPR, 0, 0);
   sg.fillStyle = '#000000';
   sg.fillRect(0, 0, W, H);
   for (var i = 0; i < sheetCells.length; i++) {
     var cell = sheetCells[i];
-    // The small copy if there is one and the held photo otherwise. Either
-    // way a tile is a decoded bitmap laid into a box, and a bake is the one
-    // moment the frame is willing to pay for it. Asking only when there is
-    // nothing to draw keeps the wire quiet: a wall of six photos already in
-    // hand costs nothing extra, and one rearranged by a sort fetches the six
-    // small copies it needs and no more.
-    var frame = thumbs.get(list[i]) || cache.get(list[i]);
-    // A photo that has not arrived gets nothing at all: no card, no name,
-    // the black the rest of the glass is already. The wall is six
-    // photographs on a black background and the ones that are not there yet
+    // The small copy if there is one and the held photo otherwise. Either way
+    // a tile is a decoded bitmap laid into a box, and a bake is the one moment
+    // the frame is willing to pay for it. Asking only when there is nothing to
+    // draw keeps the wire quiet: the rows that are already in hand cost
+    // nothing extra, and a wall scrolled into the part of the library nobody
+    // has looked at fetches the copies it can see and no more.
+    var frame = thumbs.get(cell.id) || cache.get(cell.id);
+    // A photo whose copy has not arrived gets nothing at all: no card, no
+    // name, the black the rest of the glass is already. The wall is
+    // photographs on a black background, and the ones that are not there yet
     // are simply not there.
     if (!frame) {
-      askThumb(list[i]);
+      askThumb(cell.id);
       continue;
     }
     sg.fillStyle = '#0b0b0b';
     sg.fillRect(cell.x, cell.y, cell.w, cell.h);
     var r = fitRect(frame, cell.x, cell.y, cell.w, cell.h);
     sg.drawImage(frame, snap(r.x), snap(r.y), r.w, r.h);
-    if (list[i] === current()) {
-      // The photo the slideshow is on, marked rather than centred: with
-      // six there is no middle cell to put it in.
-      sg.strokeStyle = 'rgba(255, 255, 255, 0.8)';
-      sg.lineWidth = 2;
-      sg.strokeRect(
-        snap(cell.x + 1),
-        snap(cell.y + 1),
-        snap(cell.w - 2),
-        snap(cell.h - 2)
-      );
-    }
   }
+  // The strip the sort word sits in, laid down opaque over whatever tile a
+  // scroll has run half into it. The wall scrolls under this band rather than
+  // stopping at it, which is what tells a person there is more library below.
+  sg.fillStyle = '#000000';
+  sg.fillRect(0, wallBox(), W, stripH());
   // The sort, which is the only word on the wall and doubles as the control
   // that changes it: `chooseAt` reads a tap here before it reads a cell.
   // Baked rather than drawn per frame so a pinch never lays out text.
@@ -1175,18 +1394,15 @@ function invalidateSheet() {
 // would have done it, and the wall closes back over it on the same ease a
 // spread would have used.
 //
-// Only a cell with a picture in hand can be opened. The wall is a picture of
-// what this display is holding, and a black tile is a photo that has not
-// arrived yet — opening it anyway would close the wall over nothing, leave
-// `drawZoom` with no bitmap to ride back, and let `reveal` quietly settle on
-// a neighbour, so the viewer taps one photo and lands on another with no word
-// about why. Refusing and staying on the wall is the honest half of that: the
-// photo is already on the wire (`prefetch` walks the whole window), so the
-// tile fills in and the same tap works a moment later. This happens most
-// right after a sort, when the six tiles are six photos that were never in
-// the old window.
+// A tile can be opened whether or not its photo is in hand. The wall used to
+// refuse a tile with nothing behind it, which was right when the wall was a
+// picture of what this display happened to be holding and a black tile meant
+// the bytes were already on their way. It is wrong now: the wall is the
+// library, and most of the library is not held. So the tap asks, closes the
+// wall and lets `reveal` put the photograph on the glass the moment it
+// arrives — which is the same thing that already happens when the slideshow
+// advances on to a photo that has not turned up yet.
 function openCell(id) {
-  if (!cache.has(id)) return;
   var to = place[id];
   if (to === undefined) return;
   if (to !== view.index) {
@@ -1199,21 +1415,154 @@ function openCell(id) {
   closeWall();
 }
 
-// What a tap landed on: the sort strip first, then the cells. Six tests and
-// one band, on a gesture that happens when a person decides something.
+// Where a point on the glass lands in the order, or -1 for the gutters
+// between the tiles. The same arithmetic `cells()` lays the wall out with,
+// run backwards, so a tap answers for the photo it is pointing at however far
+// the wall has been scrolled.
+function placeAt(x, y) {
+  if (x < 0 || y < 0) return -1;
+  var cols = wallCols();
+  var tile = wallTile();
+  var dx = x - wallGap();
+  var dy = y + scrollNow() - wallPad();
+  if (dx < 0 || dy < 0) return -1;
+  var col = Math.floor(dx / wallStepX());
+  if (col >= cols || dx - col * wallStepX() > tile) return -1;
+  var row = Math.floor(dy / wallStep());
+  if (dy - row * wallStep() > tile) return -1;
+  var i = row * cols + col;
+  return i < count() ? i : -1;
+}
+
+// What a tap landed on: the sort strip first, then the cell. A band and a
+// handful of divisions, on a gesture that happens when a person decides
+// something.
 function chooseAt(x, y) {
-  if (y >= H - stripH()) {
+  if (y >= wallBox()) {
     nextSort();
     return;
   }
-  for (var i = 0; i < sheetCells.length; i++) {
-    var cell = sheetCells[i];
-    if (x >= cell.x && x <= cell.x + cell.w && y >= cell.y &&
-        y <= cell.y + cell.h) {
-      openCell(cell.id);
-      return;
-    }
+  var i = placeAt(x, y);
+  if (i < 0) return;
+  openCell(at(i));
+}
+
+// ---------------------------------------------------------------
+// Scrolling the wall
+//
+// A finger on the wall goes up and down the library. It is the same finger a
+// choice is made with, so whether this was a scroll or a decision is not know-
+// able until the finger lifts — which is why they share one object rather than
+// handing the touch between two.
+// ---------------------------------------------------------------
+
+// A finger landing on the wall. It is not a `drag`: a drag is a page, and the
+// wall does not page.
+function startScroll(event) {
+  var p = event.touches[0];
+  catchScroll();
+  if (!p) return;
+  tap = {
+    x: p.clientX,
+    // Where the finger landed, and the origin a scroll is measured from. They
+    // start the same and part company the moment one begins: a scroll starts
+    // at the edge of the distance a choice is allowed, so the wall neither
+    // jumps by the play it had already been given nor loses the move that made
+    // it a scroll.
+    y0: p.clientY,
+    y: p.clientY,
+    at: now(),
+    // Where the wall was when the finger landed, and where a drag has taken
+    // it since. `scrollNow` reads `scroll` while this hand is down, so the
+    // wall follows the finger rather than waiting for it to leave.
+    from: wallScroll,
+    scroll: wallScroll,
+    v: 0,
+    lastY: p.clientY,
+    drag: false,
+  };
+  touchedAt = now();
+}
+
+function moveScroll(event) {
+  var p = event.touches[0];
+  if (!p) return;
+  touchedAt = now();
+  var dy = p.clientY - tap.y;
+  if (!tap.drag) {
+    // Still inside the distance a choice is allowed to travel: nothing moves
+    // yet, because a finger that is only on its way to choosing a photo should
+    // not drag the library along with it.
+    if (Math.abs(dy) <= TAP && Math.abs(p.clientX - tap.x) <= TAP) return;
+    tap.drag = true;
+    tap.y = tap.y0 + (dy < 0 ? -TAP : TAP);
+    dy = p.clientY - tap.y;
   }
+  var max = wallMax();
+  var want = tap.from - dy;
+  // Past either end of the library the wall still moves, but only so hard.
+  // The glass has to say "there is nothing there" without stopping dead under
+  // a hand that is still going.
+  tap.scroll = want < 0
+    ? want * SCROLL_SOFT
+    : want > max ? max + (want - max) * SCROLL_SOFT : want;
+  var t = now();
+  if (t - tap.at >= SAMPLE) {
+    // Smoothed, so one jittery sample does not decide a flick — and only
+    // taken from samples far enough apart to mean something. A scroll throws
+    // the wall a multiple of its speed, so a speed read off two events in the
+    // same millisecond is a wall thrown to the end of the library.
+    tap.v = tap.v * 0.6 + ((p.clientY - tap.lastY) / (t - tap.at)) * 0.4;
+    tap.lastY = p.clientY;
+    tap.at = t;
+  }
+  invalidateSheet();
+  requestPaint();
+}
+
+// The finger has left the wall. Nothing it was choosing, it was scrolling:
+// the wall keeps its speed, loses it up the library or down it, and lands.
+function endScroll() {
+  var chose = tap;
+  var y = chose.drag ? chose.scroll : wallScroll;
+  tap = null;
+  wallScroll = y;
+  if (!chose.drag) {
+    // A finger that travelled less than this, and left within the time, chose
+    // something rather than swiping at the wall — and only from a wall that
+    // has stopped opening or closing, which is the only wall whose cells mean
+    // what they look like.
+    if (!pinch && !zooming && now() - chose.at <= TAP_MS) {
+      chooseAt(chose.x, chose.y);
+    }
+    return;
+  }
+  // A finger held still before it lifted has no speed to carry, however fast
+  // it was moving a moment ago.
+  var v = now() - chose.at > STILL ? 0 : chose.v;
+  // A hard flick coasts longer than a gentle one, up to the limit, and the
+  // distance follows from the time so that the wall leaves the finger at the
+  // finger's own speed rather than lurching ahead of it.
+  var ms = Math.max(
+    SCROLL_NUDGE,
+    Math.min(SCROLL_MOMENTUM, Math.abs(v) * 300)
+  );
+  var to = wallClamp(y - (v * ms) / 3);
+  if (to === y) {
+    // Nothing behind the flick, or a wall pulled past an end: it goes back
+    // where it belongs rather than staying parked in the black.
+    scrollWall(y, wallClamp(y), SCROLL_NUDGE);
+    return;
+  }
+  scrollWall(y, to, ms);
+}
+
+// Turns the wall with a wheel or an arrow key. Nothing here left it with a
+// speed, so it takes the flat nudge rather than a flick's computed one.
+function nudgeWall(dy) {
+  catchScroll();
+  touchedAt = now();
+  scrollWall(wallScroll, wallClamp(wallScroll + dy), SCROLL_NUDGE);
 }
 
 // ---------------------------------------------------------------
@@ -1336,9 +1685,14 @@ function distance(a, b) {
   return Math.min(d, n - d);
 }
 
-// Drops photos far from the current one, in both of the shapes they are
-// held in: the bitmap on the glass and the small copy the wall drew. The one
-// on the glass and the one the glass is still showing always stay.
+// Drops photos far from the current one, in both of the shapes they are held
+// in: the bitmap on the glass and the small copy the wall drew. The one on the
+// glass and the one the glass is still showing always stay.
+//
+// It runs where the answer changed, which is twice: when a photo lands, and
+// when the wall repaints. The second is not a courtesy — while the wall is up
+// the slideshow is held, its window does not move, and nothing lands, so a
+// trim called only on arrivals is a trim never called during a browse at all.
 //
 // The cache is keyed by id and `place` says where each id sits in this
 // display's order, so a photo that has left the library has no place at all
@@ -1347,20 +1701,37 @@ function distance(a, b) {
 // used to cost — and which is why hiding a photo on one display stopped
 // blanking the others for a moment.
 //
-// The `thumbAsked` mark goes with it, which is what keeps that record the
-// size of the window rather than the size of the library over a week of
-// slideshow: a photo that comes back around asks again.
+// The two shapes are kept for different reasons, so they are dropped by
+// different rules. A full-size bitmap is wanted for the few slides either
+// side of the one on the glass and nothing else. A small copy is wanted for
+// whatever the wall has on screen — and a wall over the whole library has on
+// screen exactly the photos the slideshow's window has no reason to be near.
+// The row of slack either end of `cells()` is what stops a scroll dropping a
+// copy on the frame after the one that asked for it. Once the wall is closed
+// neither shape is wanted beyond the window, and the copies along with the
+// bitmaps: which is what keeps both of them the size of a wall rather than the
+// size of the library over a week of slideshow.
 function trim() {
   var nowId = current();
+  var onWall = {};
+  if (browsing()) {
+    var list = cells();
+    for (var w = 0; w < list.length; w++) onWall[list[w].id] = true;
+  }
   var doomed = [];
-  var drop = function (frame, id) {
-    if (id === nowId || id === shown) return;
-    if (place[id] === undefined || distance(place[id], view.index) > KEEP) {
-      doomed.push(id);
-    }
+  var far = function (id) {
+    return place[id] === undefined || distance(place[id], view.index) > KEEP;
   };
-  cache.forEach(drop);
-  thumbs.forEach(drop);
+  var dropPhoto = function (frame, id) {
+    if (id === nowId || id === shown || onWall[id]) return;
+    if (far(id)) doomed.push(id);
+  };
+  var dropCopy = function (photo, id) {
+    if (onWall[id]) return;
+    if (far(id)) doomed.push(id);
+  };
+  cache.forEach(dropPhoto);
+  thumbs.forEach(dropCopy);
   for (var i = 0; i < doomed.length; i++) {
     cache.delete(doomed[i]);
     // Its EXIF came in with its bytes, so it goes out with them too.
@@ -1475,6 +1846,34 @@ function onRemoved(id) {
   prefetch();
 }
 
+// The frame finished one photograph's small copy.
+//
+// Nothing is fetched here that the wall would not have asked for anyway: the
+// latch that stops a tile from asking for the same missing file on every rebake
+// is lifted, and the wall is redrawn, which is the moment it asks. Going
+// straight for the `Image` would need a second copy of `askThumb` and buy
+// nothing, because `bake` is already the thing that knows which tiles want one.
+//
+// This is the only way a wall learns. `askThumb` latches before it asks — a
+// wall rebaking sixty times a second must not put sixty requests on the wire for
+// one absent file — and without the latch being cleared the answer to a copy
+// that did not exist yet is a tile that stays black until the page is reloaded,
+// however many copies arrive after it.
+function onThumb(id) {
+  delete thumbAsked[id];
+  // Only worth the work while the wall is what is on the glass. A slideshow
+  // will ask again on its own the next time the wall opens, and repainting a
+  // photograph somebody is looking at in order to fill a tile they cannot see
+  // is the wrong thing to spend a frame on.
+  //
+  // Both halves are needed: the sheet is only rebaked when it is marked, and a
+  // wall at rest only paints when something asks it to.
+  if (browsing()) {
+    invalidateSheet();
+    requestPaint();
+  }
+}
+
 function onMessage(text) {
   var msg;
   try {
@@ -1484,6 +1883,7 @@ function onMessage(text) {
   }
   if (msg.type === 'welcome') onWelcome(msg);
   else if (msg.type === 'removed') onRemoved(msg.id);
+  else if (msg.type === 'thumb') onThumb(msg.id);
 }
 
 // ---------------------------------------------------------------
@@ -1530,9 +1930,9 @@ function send(msg) {
 // which is the cheap way to be wrong about an ambiguous swipe.
 //
 // Two fingers are a different question, so they are never a page: a pinch
-// opens the wall of six and a spread closes it. One finger on a wall that
-// is already open taps, and taps nothing else — the wall has no paging to
-// do, since everything on it is already on the glass.
+// opens the wall and a spread closes it. One finger on a wall that is already
+// open is the wall's own gesture — it scrolls up and down the library, and if
+// it turns out not to have travelled anywhere it chose a tile instead.
 // ---------------------------------------------------------------
 
 function onTouchStart(event) {
@@ -1545,10 +1945,10 @@ function onTouchStart(event) {
     // this instant, which is the only moment worth paying six blits in.
     dropPull();
     setInfo(false);
-    // A finger that had landed first and was waiting to be a choice is not
-    // one: two fingers are a pinch, and the coordinates it is holding are
-    // now a different touch.
-    tap = null;
+    // A finger that had landed first, choosing or scrolling, is not one any
+    // more: two fingers are a pinch, and the coordinates it is holding belong
+    // to a different touch. Whatever the wall had reached is where it stops.
+    catchScroll();
     startPinch(event);
     return;
   }
@@ -1560,20 +1960,16 @@ function onTouchStart(event) {
     // The same courtesy two fingers get: a photo half pulled goes back
     // rather than being left there with no hand on it.
     dropPull();
-    tap = null;
+    catchScroll();
     return;
   }
   if (browsing()) {
-    // On the wall a finger waits to find out whether it is a choice. It is
-    // deliberately not a `drag`: a drag is a page, and paging is what the
-    // slideshow does, not this.
+    // On the wall a finger either scrolls the library or chooses a tile, and
+    // the wall does not know which until the finger lifts. It is deliberately
+    // not a `drag`: a drag is a page, and paging is what the slideshow does,
+    // not this.
     drag = null;
-    tap = {
-      x: event.touches[0].clientX,
-      y: event.touches[0].clientY,
-      at: now(),
-    };
-    touchedAt = now();
+    startScroll(event);
     return;
   }
   // A finger landing mid-travel takes the photo out of the glass's hands:
@@ -1625,15 +2021,7 @@ function onTouchMove(event) {
     return;
   }
   if (tap) {
-    touchedAt = now();
-    var p = event.touches[0];
-    if (p && (Math.abs(p.clientX - tap.x) > TAP ||
-              Math.abs(p.clientY - tap.y) > TAP)) {
-      // A finger that travels over the wall is not choosing — and it is
-      // not a page either, because everything the wall shows is already on
-      // the glass and there is nowhere further to pull to.
-      tap = null;
-    }
+    moveScroll(event);
     return;
   }
   if (!drag || event.touches.length !== 1) return;
@@ -1673,12 +2061,7 @@ function onTouchEnd(event) {
     return;
   }
   if (tap) {
-    var chose = tap;
-    tap = null;
-    // Only a wall at rest takes a choice. A wall still opening or closing
-    // is a wall nobody has finished with, and a tap during it means
-    // nothing yet.
-    if (atWall() && now() - chose.at <= TAP_MS) chooseAt(chose.x, chose.y);
+    endScroll();
     return;
   }
   if (!drag) return;
@@ -1709,7 +2092,7 @@ function onTouchCancel() {
   // half off the glass, and a wall half open is settled the same way:
   // committed wherever it had got to, never left hanging between the two.
   if (pinch) endPinch();
-  tap = null;
+  catchScroll();
   if (!drag || drag.axis !== 'x') {
     drag = null;
     return;
@@ -1745,7 +2128,14 @@ function startPinch(event) {
   }
   // Fingers landing mid-travel take the wall out of the glass's hands, the
   // same way they take a photo out of them: they pick up where it actually
-  // is, not where it was heading.
+  // is, not where it was heading. The wall has to be stopped rather than
+  // coasting, because the sheet is baked at one place in the library and a
+  // scroll underneath the bake would leave it painting a different one.
+  catchScroll();
+  // A pinch out from a photo opens the wall on that photo, which means
+  // bringing it into the window the wall is looking at: the pinch has to have
+  // a cell to fly the photograph into, or the handover is a fade to black.
+  if (zoomNow() === 0) showCurrent();
   pinch = { d0: d, from: zoomNow(), zoom: zoomNow() };
   zooming = null;
   touchedAt = now();
@@ -1802,15 +2192,22 @@ function onKeyDown(event) {
     if (browsing()) closeWall();
     else openWall();
   } else if (event.key === 'Enter') {
-    // The keyboard's tap on a cell: the outline the arrows have moved *is*
-    // the choice, so this only has to stop being a wall.
+    // The wall is only for viewing, so there is nothing to confirm on it:
+    // `Return` goes back to the photograph the glass came from. Choosing a
+    // different one is a tap, and there is no mark on the wall to say which
+    // photo a key would choose.
     if (browsing()) closeWall();
+  } else if (event.key === 'ArrowUp') {
+    // One row at a time is what an arrow key is for on a wall of rows.
+    if (browsing()) nudgeWall(-wallStep());
+  } else if (event.key === 'ArrowDown') {
+    if (browsing()) nudgeWall(wallStep());
   } else if (event.key === 'ArrowRight') page(1);
   else if (event.key === 'ArrowLeft') page(-1);
   else if (event.key === 'i' || event.key === 'I') {
     // The keyboard half of the info toggle; a touch display swipes up and
     // down instead (see onTouchEnd()). The plate names one photo, so it
-    // stays down while a wall of six is up.
+    // stays down while the wall is up.
     if (!browsing()) toggleInfo();
   }
 }
@@ -1827,6 +2224,23 @@ function onClick(event) {
   }
   if (!atWall()) return;
   chooseAt(event.clientX, event.clientY);
+}
+
+// A mouse wheel over the wall, for the laptop the test pages get opened on
+// and for a display with a trackpad attached. iOS never fires one, so this is
+// not a second path through the touch code — it is the same `wallScroll`,
+// moved by whatever distance the browser has already decided on the person's
+// behalf. It moves the wall outright rather than on a glide: a wheel sends a
+// notch every few milliseconds, and an ease behind each of them is a wall that
+// lags behind the finger on the trackpad.
+function onWheel(event) {
+  if (!browsing()) return;
+  if (event.preventDefault) event.preventDefault();
+  catchScroll();
+  touchedAt = now();
+  wallScroll = wallClamp(wallScroll + event.deltaY);
+  invalidateSheet();
+  requestPaint();
 }
 
 // ---------------------------------------------------------------
@@ -1887,6 +2301,8 @@ canvas.addEventListener('touchend', onTouchEnd, false);
 canvas.addEventListener('touchcancel', onTouchCancel, false);
 // The wall's way in without a second finger. See `onClick`.
 canvas.addEventListener('click', onClick, false);
+// And the wall's way round without a second finger either.
+canvas.addEventListener('wheel', onWheel, false);
 
 resize();
 connect();

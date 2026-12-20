@@ -33,9 +33,10 @@ ExecStart=%h/photo-frame/target/release/photo-frame 0.0.0.0:8124
 # A photo-collect library is exactly that shape, so this is all it
 # needs: the keepers are read from final/, a hide lands in the exclude/
 # folder photo-collect reconciles, and the wall fills its tiles from
-# thumbs/ — a kilobyte per tile instead of a megabyte. Hiding is a
-# rename, and siblings are one filesystem unless exclude/ is itself
-# mounted over, which is the only way a hide can fail now.
+# thumbs/ — a kilobyte per tile instead of a megabyte. The frame writes
+# thumbs/ itself when nothing else has, so the tiles fill either way.
+# Hiding is a rename, and siblings are one filesystem unless exclude/ is
+# itself mounted over, which is the only way a hide can fail now.
 #
 # The old PHOTO_ROOT, PHOTO_EXCLUDE, PHOTO_THUMBS and PHOTO_HIDDEN
 # lines are retired, and a frame started with one of them refuses to

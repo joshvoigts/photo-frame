@@ -45,9 +45,9 @@ pub struct Welcome {
   /// Milliseconds a manual swipe holds the slideshow.
   pub pause_ms: u64,
   /// Whether `/thumbs/<path>` will answer, so a display only asks for the
-  /// small copies when there are small copies to ask for. A wall of six
-  /// tiles is six requests, and six 404s on an old browser is a wall that
-  /// stays black and a console nobody reads.
+  /// small copies when there are small copies to ask for. A wall scrolled
+  /// into a library with no `thumbs/` beside it has nothing to draw, and 404s
+  /// on an old browser are a wall that stays black and a console nobody reads.
   pub thumbs: bool,
   /// The whole library, numbered and named, in display order. Its length
   /// is the size of the library — there is no separate count to keep in
@@ -55,9 +55,9 @@ pub struct Welcome {
   ///
   /// Sent once per connection: the alternative is a display learning names
   /// one photo at a time, which is fine for a plate that names the photo on
-  /// the glass and useless for a wall of six or a sort by name. It is also
-  /// what lets each display keep its own order — the server offers one and
-  /// every reader arranges it, so rearranging a wall on a phone does not
+  /// the glass and useless for a wall of the library or a sort by name. It is
+  /// also what lets each display keep its own order — the server offers one
+  /// and every reader arranges it, so rearranging a wall on a phone does not
   /// move the photo on the wall in the hallway.
   pub photos: Vec<Entry>,
 }
@@ -74,6 +74,18 @@ pub enum ServerMsg {
   /// its own list and drops that one entry.
   #[serde(rename = "removed")]
   Removed { id: u32 },
+  /// A small copy now exists that did not a moment ago.
+  ///
+  /// Only the frame's own generator sends this, and it is the reason that
+  /// generator can work at its own pace. A tile that asked for a copy and got
+  /// a 404 has already written that off — asking again on every repaint is a
+  /// display hammering a server for a file it has been told does not exist —
+  /// so without this a wall opened over a library that is still being
+  /// thumbnails would stay half empty until the page was reloaded. One id per
+  /// copy lets the display forget its refusal and ask once more, which turns a
+  /// backlog into the thing filling in underneath you as you look at it.
+  #[serde(rename = "thumb")]
+  Thumb { id: u32 },
 }
 
 /// A message from a client.
@@ -101,6 +113,11 @@ pub fn welcome(state: Welcome) -> Message {
 
 pub fn removed(id: u32) -> Message {
   encode(&ServerMsg::Removed { id })
+}
+
+/// A small copy landed. See [`ServerMsg::Thumb`].
+pub fn thumb(id: u32) -> Message {
+  encode(&ServerMsg::Thumb { id })
 }
 
 /// A photo's bytes with its id in front, ready to send as one frame.

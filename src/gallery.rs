@@ -135,6 +135,21 @@ impl Gallery {
       .retain(|tx| tx.unbounded_send(msg.clone()).is_ok());
   }
 
+  /// Tells every display that a small copy it may have been refused now
+  /// exists, so the tile that asked for it can ask again.
+  ///
+  /// Sent to everyone rather than to whoever asked, because the server does
+  /// not remember which socket wanted which copy — it does not remember which
+  /// socket is which at all — and a display that had not asked yet ignores
+  /// this in two lines. During a first pass over a large library it is a
+  /// sixteen-byte frame per photograph, spread over the hours that takes.
+  pub fn small_copy(&mut self, id: u32) {
+    let msg = protocol::thumb(id);
+    self
+      .clients
+      .retain(|tx| tx.unbounded_send(msg.clone()).is_ok());
+  }
+
   fn prune(&mut self) {
     self.clients.retain(|tx| !tx.is_closed());
   }
