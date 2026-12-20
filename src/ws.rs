@@ -500,6 +500,9 @@ fn static_route(path: &[u8]) -> Option<(&'static str, &'static str)> {
     b"/selftest.html" => {
       Some(("text/html; charset=utf-8", "client/selftest.html"))
     }
+    b"/walltest.html" => {
+      Some(("text/html; charset=utf-8", "client/walltest.html"))
+    }
     b"/exif.js" => Some((
       "application/javascript; charset=utf-8",
       "client/exif.js",
@@ -754,6 +757,7 @@ mod tests {
       &b"/"[..],
       &b"/index.html"[..],
       &b"/selftest.html"[..],
+      &b"/walltest.html"[..],
       &b"/exif.js"[..],
       &b"/viewer.js"[..],
     ] {

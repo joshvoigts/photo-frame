@@ -776,6 +776,13 @@ function land() {
   slide = null;
   if (dir === 0) return;
   view.index = neighbour(view.index, dir);
+  // The wall is a picture of the window, so a swipe that moves the window
+  // has to say so like every other path that moves the index. Without this
+  // a swipe is the one change the sheet is never told about: `bake` runs
+  // when the sheet is dirty, the arrival that would have dirtied it is a
+  // photo already held, and the wall opens on the six photos from before
+  // the swipe with the outline still on the one the glass left behind.
+  invalidateSheet();
   view.changedAt = now();
   prefetch();
 }
@@ -953,17 +960,22 @@ function dropGestures() {
 
 // The six photos the wall is made of: this one, the two before it and the
 // three after — the prefetch window and nothing else, which is the point.
-// Clamped at both ends of a short library rather than wrapping, because the
-// same photo twice on one wall reads as a bug and not as a frame. Ids rather
-// than places, because the cells, the taps and the cache all speak ids.
+// The same `neighbour` paging walks, so the two cannot drift apart: at the
+// ends of the library the wall wraps the way a swipe does, and every tile is
+// a photo `prefetch` has already asked for and `trim` has no reason to drop.
+// Clamping the run instead would put two tiles on the wall that nothing ever
+// asked for — black, and closed to a tap, for as long as the display sat on
+// the first photo or the last. Nothing repeats, because the count is capped
+// at the size of the library: a seam is what wraps buys, not a duplicate.
+// Ids rather than places, because the cells, the taps and the cache all speak
+// ids.
 function tiles() {
   var list = [];
   if (count() === 0) return list;
   var n = Math.min(TILES, count());
-  var first = view.index - BEHIND;
-  if (first < 0) first = 0;
-  if (first + n > count()) first = count() - n;
-  for (var i = 0; i < n; i++) list.push(at(first + i));
+  for (var i = 0; i < n; i++) {
+    list.push(at(neighbour(view.index, i - BEHIND)));
+  }
   return list;
 }
 

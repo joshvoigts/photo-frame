@@ -1,0 +1,646 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>wall self-test</title>
+  <style>
+    body {
+      margin: 0;
+      padding: 16px;
+      background: #111;
+      color: #ddd;
+      font: 13px/1.5 ui-monospace, Menlo, monospace;
+    }
+
+    h1 { font-size: 15px; margin: 0 0 4px; }
+    #summary { font-weight: bold; }
+    #summary.pass { color: #7d7; }
+    #summary.fail { color: #f88; }
+    pre { white-space: pre-wrap; word-wrap: break-word; }
+    .fail-line { color: #f88; }
+    .note { color: #888; }
+
+    /* The glass viewer.js paints to. It is real rather than stubbed — see the
+       note above the script below — and pinned to a pixel so it is out of the
+       way of the report. */
+    #photo {
+      position: fixed;
+      left: 0;
+      top: 0;
+      width: 1px;
+      height: 1px;
+      opacity: 0;
+    }
+  </style>
+</head>
+<body>
+  <h1>wall self-test</h1>
+  <p id="summary">running…</p>
+  <pre id="log"></pre>
+  <p class="note">
+    The wall of six: which photos it shows, which cell a tap lands on, how far
+    a pinch has to travel to commit, and when its baked sheet is allowed to be
+    repainted. Everything here is arithmetic and state, so it can be asserted
+    without a finger — but it runs on <code>viewer.js</code> itself, not on a
+    copy of its rules, which is the only way a test catches the wall drifting
+    from the window it is supposed to be made of.
+  </p>
+
+  <canvas id="photo"></canvas>
+  <button id="hide" type="button">&times;</button>
+  <div id="info" hidden></div>
+
+  <script>
+  // Three things are switched off before `viewer.js` loads, and each one is a
+  // test result rather than a convenience.
+  //
+  // No animation frames and no half-second clock: `paint` rebakes a dirty wall
+  // and clears the flag, so a frame landing between two assertions would
+  // quietly settle the very thing the next one asks about. Every paint here is
+  // called by hand.
+  //
+  // No socket: this page tests the wall, not the wire, and a `send` that
+  // answers false is what keeps `prefetch` from marking photos as in flight
+  // that nothing will ever answer for.
+  (function () {
+    window.requestAnimationFrame = function () {};
+    window.webkitRequestAnimationFrame = function () {};
+    window.setInterval = function () { return 0; };
+    window.WebSocket = function () { this.readyState = 0; };
+    window.WebSocket.OPEN = 1;
+  })();
+  </script>
+  <script src="/viewer.js"></script>
+  <script>
+  // The same reasoning as `selftest.html`, one file over: `viewer.js` runs in
+  // exactly one browser that matters — an iPad 2 on iOS 9.3 — and that browser
+  // has no module loader, no npm and no test runner. So this is a page.
+  //
+  // `viewer.js` declares everything with `var` and `function` at the top level
+  // of a classic script, which is to say as globals: the wall's own `tiles`,
+  // `cells`, `chooseAt`, `movePinch`, `bake` and `sheetDirty` are what these
+  // assertions read and call, with nothing between them and the page.
+  //
+  // Run it on the display as well as on a laptop:
+  // `http://<host>:8124/walltest.html`.
+  (function () {
+    'use strict';
+
+    var pass = 0;
+    var fail = 0;
+    var lines = [];
+
+    function note(line, bad) {
+      lines.push('<span' + (bad ? ' class="fail-line"' : '') + '>' + line + '</span>');
+    }
+
+    function check(name, got, want) {
+      if (got === want) {
+        pass += 1;
+        note('ok    ' + name);
+        return;
+      }
+      fail += 1;
+      note('FAIL  ' + name, true);
+      note('  got:  ' + JSON.stringify(got), true);
+      note('  want: ' + JSON.stringify(want), true);
+    }
+
+    // For a number read off an animation in flight, where the frame the clock
+    // is on at the instant of the reading is not the one it started on.
+    function nearly(name, got, want) {
+      if (Math.abs(got - want) < 0.01) {
+        pass += 1;
+        note('ok    ' + name);
+        return;
+      }
+      fail += 1;
+      note('FAIL  ' + name, true);
+      note('  got:  ' + got, true);
+      note('  want: ' + want + ' \u00b1 0.01', true);
+    }
+
+    function same(name, got, want) {
+      check(name, JSON.stringify(got), JSON.stringify(want));
+    }
+
+    // ---------------------------------------------------------
+    // A library to point the wall at
+    // ---------------------------------------------------------
+
+    // Names deliberately out of index order (`7` and `20` share no factor, so
+    // every name is distinct over twenty photos). `shuffle` is the listing as
+    // sent and `oldest` is a name sort, so the two have to disagree or the
+    // sort tests prove nothing.
+    function nameOf(id) {
+      return 'p' + (id * 7) % 20 + '.jpg';
+    }
+
+    function ids(n) {
+      var out = [];
+      for (var i = 0; i < n; i++) out.push(i);
+      return out;
+    }
+
+    // Back to a known state, so no test inherits a wall from the one before
+    // it. `reset` writes the page's own globals rather than going through
+    // `onWelcome`, which would need a server, a socket and a real library.
+    function reset(n, index) {
+      listing = [];
+      names = {};
+      for (var i = 0; i < n; i++) {
+        listing.push({ i: i, n: nameOf(i) });
+        names[i] = nameOf(i);
+      }
+      sort = 0;
+      cache.clear();
+      thumbs.clear();
+      metas.clear();
+      thumbAsked = {};
+      asked = {};
+      applySort(index || 0);
+      view.index = index || 0;
+      view.interval_ms = 10000;
+      view.pause_ms = 120000;
+      view.thumbs = false;
+      loaded = true;
+      shown = -1;
+      waitingSince = 0;
+      infoUntil = 0;
+      drag = null;
+      slide = null;
+      pinch = null;
+      zooming = null;
+      zoom = 0;
+      tap = null;
+      touchedAt = 0;
+      view.pausedUntil = 0;
+      sheet = null;
+      sheetCells = [];
+      sheetDirty = true;
+    }
+
+    function glass(w, h) {
+      W = w;
+      H = h;
+    }
+
+    // The frames the wall draws are canvases scaled to the glass, so the
+    // stand-ins are canvases too: `bake` blits whatever it finds, and a plain
+    // object is not something `drawImage` will take. Nothing here looks at
+    // what is inside one — `fitRect` wants a width and a height, and `openCell`,
+    // `trim` and `bake` only ask whether a tile has a picture at all.
+    function frame(w, h) {
+      var c = document.createElement('canvas');
+      c.width = w;
+      c.height = h;
+      return c;
+    }
+
+    function hold(list) {
+      for (var i = 0; i < list.length; i++) {
+        cache.set(list[i], frame(400, 300));
+      }
+    }
+
+    function held(list) {
+      var missing = [];
+      for (var i = 0; i < list.length; i++) {
+        if (!cache.has(list[i])) missing.push(list[i]);
+      }
+      return missing;
+    }
+
+    // ---------------------------------------------------------
+    // Which six photos the wall is made of
+    // ---------------------------------------------------------
+
+    reset(20, 10);
+    check('the window is two behind and three ahead', TILES, BEHIND + 1 + AHEAD);
+    same('the wall is that window', tiles(), [8, 9, 10, 11, 12, 13]);
+
+    reset(20, 0);
+    same('the front wraps back, as a swipe does', tiles(), [18, 19, 0, 1, 2, 3]);
+
+    reset(20, 19);
+    same('and the back wraps forward', tiles(), [17, 18, 19, 0, 1, 2]);
+
+    reset(4, 2);
+    same('a short library shows what there is', tiles(), [0, 1, 2, 3]);
+
+    reset(4, 0);
+    same('once round, never twice', tiles(), [2, 3, 0, 1]);
+
+    reset(1, 0);
+    same('and one photo shows one photo', tiles(), [0]);
+
+    reset(0, 0);
+    same('an empty library has no wall', tiles(), []);
+    openWall();
+    check('which the keyboard is told about', zoom, 0);
+    check('and does not animate into', zooming, null);
+
+    // What every window owes: no repeats, the photo on the glass, a cell for
+    // that photo so `drawZoom` can land the riding photo where the sheet drew
+    // it, and — the one that was missing — no photo the window did not ask
+    // for, which is what makes "a wall costs no wire" true at the ends of the
+    // library as well as in the middle.
+    (function () {
+      var bad = [];
+      var sizes = [2, 5, 6, 7, 13, 40];
+      for (var s = 0; s < sizes.length; s++) {
+        var n = sizes[s];
+        for (var index = 0; index < n; index++) {
+          reset(n, index);
+          glass(1024, 768);
+          bake();
+          var list = tiles();
+          var want = Math.min(TILES, n);
+          var seen = {};
+          var problem = null;
+          if (list.length !== want) problem = 'length';
+          for (var i = 0; i < list.length && !problem; i++) {
+            if (seen[list[i]]) problem = 'a photo twice';
+            seen[list[i]] = true;
+          }
+          if (!problem && !seen[current()]) problem = 'no current';
+          if (!problem && n >= TILES) {
+            for (var d = -BEHIND; d <= AHEAD; d++) {
+              if (!seen[at(neighbour(index, d))]) problem = 'off the window';
+            }
+          }
+          if (!problem && !cellOf(current())) problem = 'no cell for current';
+          if (problem) bad.push(n + '@' + index + ': ' + problem);
+        }
+      }
+      same('every window holds, at every size', bad, []);
+    })();
+
+    // ---------------------------------------------------------
+    // When the baked wall is allowed to be repainted
+    // ---------------------------------------------------------
+
+    // The wall is six blits, spent once when the second finger lands, and
+    // repainted on the first frame with nothing moving on it. Both halves of
+    // that matter: rebaking mid-pinch is the frame cost the design exists to
+    // avoid, and never rebaking is a wall of the wrong photos.
+    glass(1024, 768);
+    reset(20, 10);
+    bake();
+    check('a bake settles the sheet', sheetDirty, false);
+
+    pinch = { d0: 200, from: 0, zoom: 0.5 };
+    invalidateSheet();
+    paint();
+    check('a bake waits for the fingers to leave', sheetDirty, true);
+    pinch = null;
+    zoom = 1;
+    paint();
+    check('and runs on the first still frame', sheetDirty, false);
+
+    // Every path that moves the index owes the sheet a mark, because the six
+    // photos are derived from it. A swipe landing is the one that once went
+    // unmarked: the wall opened on the window from before the swipe, outline
+    // still ringed round the photo the glass had already left.
+    reset(20, 10);
+    bake();
+    advance(1);
+    check('the clock marks the wall', sheetDirty, true);
+
+    reset(20, 10);
+    bake();
+    slide = { dir: 1, from: -100, to: -100, at: now(), ms: 1 };
+    land();
+    check('a swipe landing moves the glass', view.index, 11);
+    check('and marks the wall', sheetDirty, true);
+
+    reset(20, 10);
+    bake();
+    slide = { dir: 0, from: -40, to: 0, at: now(), ms: 1 };
+    land();
+    check('a pull that springs back marks nothing', sheetDirty, false);
+    check('and moves nothing', view.index, 10);
+
+    // The window is the cache, and the cache is kept to the window, so a wall
+    // over six held photos is a wall that asks the server for nothing.
+    (function () {
+      var bad = [];
+      var sizes = [6, 7, 20];
+      for (var s = 0; s < sizes.length; s++) {
+        var n = sizes[s];
+        for (var index = 0; index < n; index++) {
+          reset(n, index);
+          glass(1024, 768);
+          var list = tiles();
+          hold(list);
+          thumbs.set(list[0], frame(200, 150));
+          thumbAsked[list[0]] = true;
+          trim();
+          if (held(list).length) bad.push(n + '@' + index + ' dropped a tile');
+          if (!thumbs.has(list[0])) bad.push(n + '@' + index + ' dropped a copy');
+          if (!thumbAsked[list[0]]) bad.push(n + '@' + index + ' forgot it asked');
+        }
+      }
+      same('the cache keeps every tile', bad, []);
+    })();
+
+    // ---------------------------------------------------------
+    // The cells, and what a tap lands on
+    // ---------------------------------------------------------
+
+    // A wall is one screen: nothing scrolls, so every cell has to be inside
+    // the glass and above the strip along its bottom edge, and no two of them
+    // may overlap or a tap could answer for the wrong photo.
+    function checkCells(name) {
+      var bad = [];
+      var box = H - stripH();
+      for (var i = 0; i < sheetCells.length; i++) {
+        var c = sheetCells[i];
+        if (c.w <= 0 || c.h <= 0) bad.push('cell ' + i + ' is empty');
+        if (c.x < 0 || c.y < 0) bad.push('cell ' + i + ' off the left or top');
+        if (c.x + c.w > W + 1e-9) bad.push('cell ' + i + ' off the right');
+        if (c.y + c.h > box + 1e-9) bad.push('cell ' + i + ' over the strip');
+        for (var j = i + 1; j < sheetCells.length; j++) {
+          var d = sheetCells[j];
+          if (c.x < d.x + d.w - 1e-9 && d.x < c.x + c.w - 1e-9 &&
+              c.y < d.y + d.h - 1e-9 && d.y < c.y + c.h - 1e-9) {
+            bad.push('cells ' + i + ' and ' + j + ' overlap');
+          }
+        }
+      }
+      same(name, bad, []);
+    }
+
+    function columns() {
+      var seen = {};
+      var n = 0;
+      for (var i = 0; i < sheetCells.length; i++) {
+        if (!seen[sheetCells[i].x]) {
+          seen[sheetCells[i].x] = true;
+          n += 1;
+        }
+      }
+      return n;
+    }
+
+    glass(1024, 768);
+    reset(20, 10);
+    bake();
+    check('three across in landscape', columns(), 3);
+    checkCells('a landscape wall fits the glass');
+
+    glass(768, 1024);
+    reset(20, 10);
+    bake();
+    check('two across in portrait', columns(), 2);
+    checkCells('a portrait wall fits the glass');
+
+    glass(320, 480);
+    reset(1, 0);
+    bake();
+    check('one photo is one cell', sheetCells.length, 1);
+    checkCells('on the smallest glass in the house');
+
+    glass(1024, 768);
+    reset(4, 3);
+    bake();
+    same('four photos fill four cells', sheetCells.length, 4);
+    checkCells('with nothing hanging off the bottom');
+
+    // A tap in the middle of a cell opens that cell's photo, on the same
+    // arithmetic that drew it.
+    (function () {
+      reset(20, 10);
+      hold(tiles());
+      zoom = 1;
+      bake();
+      var bad = [];
+      for (var i = 0; i < sheetCells.length; i++) {
+        var cell = sheetCells[i];
+        view.index = 10;
+        zoom = 1;
+        zooming = null;
+        chooseAt(cell.x + cell.w / 2, cell.y + cell.h / 2);
+        if (view.index !== place[cell.id]) {
+          bad.push('cell ' + i + ' opened ' + order[view.index]);
+        }
+        if (!zooming || zooming.to !== 0) {
+          bad.push('cell ' + i + ' did not close the wall over it');
+        }
+      }
+      same('every cell opens its own photo', bad, []);
+    })();
+
+    // A black tile is a photo that has not arrived. Opening it would close the
+    // wall over nothing and land the viewer somewhere else, so it refuses and
+    // the wall stays up.
+    reset(20, 10);
+    zoom = 1;
+    bake();
+    chooseAt(sheetCells[3].x + 2, sheetCells[3].y + 2);
+    check('a tile with nothing in it opens nothing', view.index, 10);
+    check('and leaves the wall where it was', zooming, null);
+
+    // The padding between cells belongs to no photo.
+    reset(20, 10);
+    hold(tiles());
+    zoom = 1;
+    bake();
+    var gapX = (sheetCells[0].x + sheetCells[0].w + sheetCells[1].x) / 2;
+    var midY = sheetCells[0].y + sheetCells[0].h / 2;
+    chooseAt(gapX, midY);
+    check('a tap between two cells chooses nothing', view.index, 10);
+    check('and does not change the order', sort, 0);
+
+    // The word along the bottom is the sort, and the sort control.
+    reset(20, 10);
+    zoom = 1;
+    bake();
+    chooseAt(W / 2, H - 2);
+    check('the strip changes the order', sort, 1);
+    check('on the same photo', current(), 10);
+    check('and the wall is repainted with it', sheetDirty, true);
+    chooseAt(W / 2, H - 2);
+    check('again is the third order', sort, 2);
+    chooseAt(W / 2, H - 2);
+    check('and wraps back to the one the server sent', sort, 0);
+    check('still on the same photo', current(), 10);
+
+    // The two name orders, checked as orderings rather than against a named
+    // photo: the fixtures' names are `p0.jpg`, `p1.jpg`, `p10.jpg` in that
+    // string order, which is not the numeric one, and that is the point — a
+    // name sort is exactly as chronological as the names happen to be.
+    function ordered(list, forwards) {
+      for (var i = 1; i < list.length; i++) {
+        var before = names[list[i - 1]];
+        var after = names[list[i]];
+        if (forwards ? before > after : before < after) return false;
+      }
+      return true;
+    }
+
+    glass(1024, 768);
+    reset(20, 5);
+    sort = 1;
+    applySort(5);
+    check('oldest is the names ascending', ordered(order, true), true);
+    check('and not the order the server sent', order[0] !== 0 || order[1] !== 1, true);
+    sort = 2;
+    applySort(5);
+    check('newest is the names descending', ordered(order, false), true);
+    check('and the glass stays on its photo', current(), 5);
+    sort = 0;
+    applySort(5);
+    same('shuffle is the listing as sent', order, ids(20));
+    check('which also stays on its photo', current(), 5);
+
+    // ---------------------------------------------------------
+    // The pinch
+    // ---------------------------------------------------------
+
+    // Two fingers and one number: half the spread covers the whole way, and a
+    // release past halfway commits to whichever end it was heading for.
+    function touch(from, to) {
+      return {
+        touches: [
+          { clientX: from, clientY: 100 },
+          { clientX: to, clientY: 100 },
+        ],
+      };
+    }
+
+    reset(20, 10);
+    pinch = { d0: 200, from: 0, zoom: 0 };
+    movePinch(touch(0, 200));
+    check('fingers that have not moved open nothing', pinch.zoom, 0);
+    movePinch(touch(0, 100));
+    check('half the spread opens the wall', pinch.zoom, 1);
+    movePinch(touch(0, 400));
+    check('and going the other way cannot pass the photo', pinch.zoom, 0);
+    pinch.zoom = 0.6;
+    movePinch(touch(0, 10));
+    check('two fingers on top of each other say nothing', pinch.zoom, 0.6);
+    pinch = null;
+
+    reset(20, 10);
+    pinch = { d0: 200, from: 0, zoom: 0.49 };
+    endPinch();
+    check('short of halfway it springs back', zooming.to, 0);
+    check('from wherever the fingers left it', zooming.from, 0.49);
+    check('and a wobble holds nothing up', view.pausedUntil, 0);
+    zooming = null;
+    pinch = { d0: 200, from: 0, zoom: 0.5 };
+    endPinch();
+    check('at halfway it commits to the wall', zooming.to, 1);
+    zooming = null;
+    pinch = { d0: 200, from: 0.8, zoom: 0.2 };
+    endPinch();
+    check('a pinch that opened the wall holds the slideshow',
+      view.pausedUntil > 0, true);
+    pinch = null;
+    zooming = null;
+
+    // Paging and the wall are never both possible, and a cell is only chosen
+    // from a wall that has stopped moving.
+    reset(20, 10);
+    check('a photo is not browsing', browsing(), false);
+    check('and is not at the wall', atWall(), false);
+    zoom = 0.5;
+    check('half out is browsing', browsing(), true);
+    check('but not a wall anyone can choose from', atWall(), false);
+    zoom = 0;
+    zooming = { from: 0, to: 1, at: now(), ms: 1000 };
+    check('a wall in flight is browsing', browsing(), true);
+    check('and takes no taps', atWall(), false);
+    zooming = null;
+    zoom = 1;
+    check('a settled wall is at the wall', atWall(), true);
+    pinch = { d0: 200, from: 1, zoom: 1 };
+    check('two fingers back on it are not a choice', atWall(), false);
+    pinch = null;
+    zoom = 0;
+
+    // The keyboard gets the same wall, and has to grab the animation where it
+    // actually is: `zoom` stays at zero until the travel lands, so a closing
+    // that starts from the settled number is a no-op mid-open.
+    reset(20, 10);
+    onKeyDown({ key: 'Escape' });
+    check('Esc opens the wall', zooming.to, 1);
+    check('and starts the idle hold', touchedAt > 0, true);
+    zooming = { from: 0, to: 1, at: now() - 200, ms: 1000 };
+    check('mid-open, the settled number is still back at the photo', zoom, 0);
+    var flying = zoomNow();
+    onKeyDown({ key: 'Escape' });
+    nearly('Esc takes the flight from where it actually is', zooming.from, flying);
+    check('and sends it back to the photo', zooming.to, 0);
+    zooming = null;
+    zoom = 1;
+    onKeyDown({ key: 'Enter' });
+    check('Enter closes a wall open by keyboard', zooming.to, 0);
+    zooming = null;
+    zoom = 1;
+
+    // The hide mark belongs to one photo, so it goes away with the glass.
+    renderChrome();
+    check('the hide mark goes with the wall', hideButton.hidden, true);
+    check('and nothing is hideable from the wall', settled(), false);
+    zoom = 0;
+    renderChrome();
+    check('and comes back with the photo', hideButton.hidden, false);
+
+    // ---------------------------------------------------------
+    // A wall left alone
+    // ---------------------------------------------------------
+
+    // The wall is a detour, and it takes itself back to being a frame once
+    // whoever opened it has stopped — for as long as a swipe holds the
+    // slideshow, with a floor so `PHOTO_PAUSE=0` cannot take it away before
+    // anyone has read a tile.
+    reset(20, 10);
+    zoom = 1;
+    touchedAt = now();
+    tick();
+    check('a wall just touched stays up', zooming, null);
+
+    touchedAt = now() - 600000;
+    tick();
+    check('a wall nobody has touched goes home', zooming.to, 0);
+    zooming = null;
+
+    view.pause_ms = 0;
+    zoom = 1;
+    touchedAt = now() - 29000;
+    tick();
+    check('a half-minute floor keeps it up', zooming, null);
+    touchedAt = now() - 31000;
+    tick();
+    check('and then it closes', zooming.to, 0);
+    zooming = null;
+
+    // A swipe's hold is the wall's hold, whichever the server set it to.
+    view.pause_ms = 90000;
+    zoom = 1;
+    touchedAt = now() - 89000;
+    tick();
+    check('a wall holds as long as a swipe does', zooming, null);
+    touchedAt = now() - 91000;
+    tick();
+    check('and no longer', zooming.to, 0);
+    zooming = null;
+
+    // ---------------------------------------------------------
+    // The report
+    // ---------------------------------------------------------
+
+    var box = document.getElementById('summary');
+    box.textContent = fail === 0
+      ? pass + ' passed'
+      : pass + ' passed, ' + fail + ' FAILED';
+    box.className = fail === 0 ? 'pass' : 'fail';
+    document.getElementById('log').innerHTML = lines.join('\n');
+    document.title = (fail === 0 ? 'PASS' : 'FAIL') + ' \u2014 wall self-test';
+  })();
+  </script>
+</body>
+</html>
