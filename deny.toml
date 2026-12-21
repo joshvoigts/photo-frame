@@ -1,0 +1,32 @@
+# Dependency policy for photo-frame. The remote ci sequence runs cargo-deny
+# with --workspace --locked so the lockfile and this policy are checked together.
+
+[advisories]
+yanked = "deny"
+# Do not add an ignore without recording why the advisory does not affect
+# this tree and which dependency release removes it.
+ignore = []
+
+[licenses]
+allow = [
+  "Apache-2.0",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "MIT",
+  "Unicode-3.0",
+  "Zlib",
+]
+# photo-frame is unpublished and declares no license. Do not invent a license
+# just to make this check pass.
+private = { ignore = true }
+unused-allowed-license = "allow"
+confidence-threshold = 0.8
+
+[bans]
+# Transitive duplicates are allowed; review cargo tree -d before adding one.
+multiple-versions = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

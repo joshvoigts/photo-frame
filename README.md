@@ -149,7 +149,26 @@ cargo test
 pnpm test
 ```
 
-The first covers the server; the second runs `client/selftest.html` and `client/walltest.html` headlessly in Node — the pages themselves, given a stub document and a canvas that accepts drawing and remembers nothing. Neither needs dependencies, so neither has a build step. The pages still want opening on the display after a change to what they cover: Node cannot tell you that iOS 9.3 parses the file, or that the wall paints what it means.
+The first covers the server; the second runs `client/selftest.html` and `client/walltest.html` headlessly in Node — the pages themselves, given a stub document and a canvas that accepts drawing and remembers nothing. The browser pages need no dependencies or build step. The pages still want opening on the display after a change to what they cover: Node cannot tell you that iOS 9.3 parses the file, or that the wall paints what it means.
+
+## Lint and audit
+
+The Edwin `cargo_test` tool runs the project's `rcargo ci` sequence:
+
+```
+clippy --workspace -q
+test --workspace -q
+deny --workspace --locked check --hide-inclusion-graph
+```
+
+Install Clippy through the Rust toolchain and `cargo-deny` on the remote host:
+
+```
+rustup component add clippy rustfmt
+cargo install cargo-deny --locked
+```
+
+The audit starts with no advisory ignores, and `deny.toml` contains the license and source policy. Formatting is not part of this remote sequence; run `cargo fmt --all -- --check` manually when needed.
 
 ## Layout
 
@@ -166,6 +185,7 @@ The first covers the server; the second runs `client/selftest.html` and `client/
 - `client/walltest.html` — the wall's tests, run the same way
 - `test/pages.js` — both pages, run headlessly by `pnpm test`
 - `package.json` — that one script, and no dependencies
+- `deny.toml` — dependency advisory, license, and source policy
 - `example/photo-frame.service` — example systemd user unit
 
 ## Notes

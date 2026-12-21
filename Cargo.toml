@@ -2,6 +2,9 @@
 name = "photo-frame"
 version = "0.1.0"
 edition = "2021"
+# No license is declared here, so keep the package unpublished. The audit
+# policy skips license checks for this unpublished package.
+publish = false
 
 [dependencies]
 # Small copies for the wall, made here when the library has none. Only the
