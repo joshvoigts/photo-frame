@@ -1,4 +1,5 @@
-//! The one EXIF tag the frame reads: `Orientation`.
+//! The EXIF tag the thumbnail path reads: `Orientation`.
+//! Caption search lives in `search.rs`, which uses the EXIF reader directly.
 //!
 //! ## What the tag is
 //!

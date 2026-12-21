@@ -27,6 +27,15 @@ pub struct Photo {
   pub path: PathBuf,
 }
 
+/// One photo in a search snapshot. The paths are cloned only when a search
+/// is requested; the blocking search task then owns this snapshot and never
+/// holds the gallery lock while reading a file.
+pub struct SearchPhoto {
+  pub id: u32,
+  pub path: PathBuf,
+  pub name: String,
+}
+
 /// The photo tree in display order.
 ///
 /// The order is deterministic but random-looking: each photo sits
@@ -127,6 +136,20 @@ impl Library {
   pub fn listing(&self) -> Vec<(u32, String)> {
     (0..self.photos.len())
       .map(|index| (self.photos[index].id, self.name(index)))
+      .collect()
+  }
+
+  /// A consistent snapshot for an explicit caption search. Keeping this
+  /// separate from `listing` means the normal welcome stays small and the
+  /// search task can own its paths without borrowing the gallery across an
+  /// await.
+  pub fn search_photos(&self) -> Vec<SearchPhoto> {
+    (0..self.photos.len())
+      .map(|index| SearchPhoto {
+        id: self.photos[index].id,
+        path: self.photos[index].path.clone(),
+        name: self.name(index),
+      })
       .collect()
   }
 

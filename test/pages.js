@@ -49,6 +49,7 @@ function element(tag) {
     width: 0,
     height: 0,
     hidden: false,
+    value: '',
     textContent: '',
     className: '',
     innerHTML: '',
@@ -83,11 +84,15 @@ function documentStub() {
     photo: element('canvas'),
     info: element('div'),
     hide: element('button'),
+    search: element('input'),
+    'sort-select': element('select'),
+    'wall-controls': element('div'),
     summary: element('p'),
     log: element('pre'),
   };
   Object.assign(byTag, seed);
   Object.assign(byId, seed);
+  byId['wall-controls'].hidden = true;
   return doc;
 }
 
@@ -107,6 +112,7 @@ function world() {
     webkitRequestAnimationFrame: noop,
     setInterval: () => 0,
     setTimeout: () => 0,
+    clearTimeout: () => {},
     performance: {
       now: () => Number(process.hrtime.bigint()) / 1e6 - started,
     },

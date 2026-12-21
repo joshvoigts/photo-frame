@@ -3,11 +3,11 @@
 // ---------------------------------------------------------------
 // EXIF, read off the bytes a photo arrived as.
 //
-// The server is a catalog: it sends a file's own bytes and looks at none
-// of them. That leaves the only copy of a photo's EXIF block in the
-// display's hands, so it is read here, out of the same bytes that are
-// handed to the decoder — nothing is asked of the server twice and no
-// pixel is touched.
+// The slideshow path sends a file's own bytes and looks at none of them. That
+// leaves the photo's EXIF block in the display's hands, so it is read here, out
+// of the same bytes that are handed to the decoder — no pixel is touched. The
+// separate tile-search path reads bounded headers for captions; it never needs
+// to send those bytes through the slideshow.
 //
 // Two jobs live in that block. The camera tags are most of the plate, and
 // `UserComment` carries a photo-collect packet: `key=value` lines with the

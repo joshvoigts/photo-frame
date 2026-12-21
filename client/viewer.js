@@ -4,7 +4,8 @@
 // Photo frame client.
 //
 // The server is a catalog: it hands over the bytes of whichever photo a
-// display asks for, and nothing else. Everything else happens here. This
+// display asks for, and answers explicit tile-view keyword searches. Everything
+// else happens here. This
 // page keeps its own clock, its own place in the library, its own order for
 // it and its own cache, so a display that is swiping quickly is never waiting
 // behind another display's render, one display moving on never drags the
@@ -218,6 +219,19 @@ var view = {
 var loaded = false; // true once the server has said what it has
 var infoUntil = 0; // when the plate takes itself down, 0 while it is off
 var infoBox = document.querySelector('#info');
+var searchBox = document.querySelector('#search');
+var sortBox = document.querySelector('#sort-select');
+var wallControls = document.querySelector('#wall-controls');
+// The tile view can filter the sorted library without changing the order used
+// by the slideshow. `null` means that no search response has arrived yet; an
+// empty object is a completed search with no matches.
+var query = '';
+var searchMatches = null;
+var searchTimer = null;
+var searchPending = false;
+var searchGeneration = 0; // next request id
+var searchSent = 0; // request id awaiting an answer, 0 for none
+var SEARCH_DELAY = 250;
 // The library, as the server named it, in the order the server chose:
 // `{i, n}` per photo, every photo, once, in the welcome. Names for photos
 // that have never been fetched is what lets the wall say what it is showing
@@ -324,6 +338,109 @@ var hideButton = document.querySelector('#hide');
 // opening forty thousand JPEGs to read one tag out of each.
 var SORTS = ['shuffle', 'oldest', 'newest'];
 
+// The words in a query, with whitespace runs collapsed just as
+// `photo-collect grep` does after the shell has parsed them. An empty query
+// means the whole library.
+function queryTerms(text) {
+  // Shell-like quotes keep a phrase together, and backslash escapes a space or
+  // quote. This is the browser equivalent of the arguments photo-collect grep
+  // receives after the shell has parsed them.
+  var input = String(text || '');
+  var out = [];
+  var word = '';
+  var quote = '';
+  var escaped = false;
+  var started = false;
+  function finish() {
+    if (started && word) {
+      var normalized = word.replace(/\s+/g, ' ')
+        .replace(/^\s+|\s+$/g, '');
+      if (normalized) out.push(normalized.toLowerCase());
+    }
+    word = '';
+    started = false;
+  }
+  for (var i = 0; i < input.length; i++) {
+    var c = input.charAt(i);
+    if (escaped) {
+      word += c;
+      started = true;
+      escaped = false;
+    } else if (c === '\\') {
+      escaped = true;
+      started = true;
+    } else if (quote) {
+      if (c === quote) quote = '';
+      else word += c;
+      started = true;
+    } else if (c === '"' || (c === "'" && !started)) {
+      quote = c;
+      started = true;
+    } else if (/\s/.test(c)) {
+      finish();
+    } else {
+      word += c;
+      started = true;
+    }
+  }
+  if (escaped) word += '\\';
+  finish();
+  return out;
+}
+
+// The text a photo can be found by locally. The server also searches the
+// captions in files that have not been opened; the loaded EXIF lines make the
+// first keystrokes useful before that response arrives.
+function searchableText(id) {
+  var text = names[id] || '';
+  var meta = metas.get(id);
+  if (meta) {
+    for (var i = 0; i < meta.length; i++) {
+      if (meta[i].label === 'Caption' || meta[i].label === 'Description') {
+        text += '\n' + meta[i].value;
+      }
+    }
+  }
+  return text;
+}
+
+function matchesQuery(id, terms) {
+  var text = searchableText(id).toLowerCase();
+  for (var i = 0; i < terms.length; i++) {
+    if (text.indexOf(terms[i]) < 0) return false;
+  }
+  return true;
+}
+
+function localMatches(text) {
+  var terms = queryTerms(text);
+  var found = {};
+  for (var i = 0; i < order.length; i++) {
+    var id = order[i];
+    if (matchesQuery(id, terms)) found[id] = true;
+  }
+  return found;
+}
+
+// The order used only by the wall. `order` remains the complete, sorted
+// slideshow order, so clearing a search or closing the wall never loses the
+// photo the slideshow was on.
+function wallOrder() {
+  var terms = queryTerms(query);
+  if (!terms.length) return order;
+  if (!searchMatches) return [];
+  var out = [];
+  for (var i = 0; i < order.length; i++) {
+    var id = order[i];
+    if (searchMatches[id]) out.push(id);
+  }
+  return out;
+}
+
+function wallCount() {
+  return wallOrder().length;
+}
+
 // How many photos there are: the length of the order rather than a number
 // kept next to it, so the two cannot disagree about how big the library is.
 function count() {
@@ -378,19 +495,117 @@ function applySort(stayOn) {
   trim();
 }
 
-// The wall's sort control: the next order under the same photo. Staying put
+// The wall's sort control: change the order under the same photo. Staying put
 // is the whole reason the wire speaks ids — under positions this would have
 // been a different picture, and the glass would blink for no reason.
-function nextSort() {
+function setSort(next) {
+  if (next < 0 || next >= SORTS.length) return;
   var was = current();
   // Rearranging the wall is somebody still looking at it, and a mouse gets
   // here without a touch ever setting `touchedAt`.
   touchedAt = now();
-  sort = (sort + 1) % SORTS.length;
+  // Stop a coast or drag against the old ordering before replacing it.
+  catchScroll();
+  sort = next;
+  if (sortBox) sortBox.value = SORTS[sort];
   applySort(was);
+  wallScroll = wallClamp(wallScroll);
   invalidateSheet();
   prefetch();
   requestPaint();
+}
+
+function onSortChange() {
+  if (!sortBox) return;
+  var next = SORTS.indexOf(sortBox.value);
+  if (next < 0) {
+    sortBox.value = SORTS[sort];
+    return;
+  }
+  setSort(next);
+}
+
+// Search is a wall-only view over the same sorted ids. Keep the local name /
+// loaded-caption matches while the server scans the rest, then replace them
+// with its complete answer when it arrives.
+function setSearchPending(pending) {
+  if (searchPending === pending) return;
+  searchPending = pending;
+  // The empty-wall message is baked into the sheet, so a pending-state change
+  // must invalidate it even when no photo or query changed.
+  invalidateSheet();
+  requestPaint();
+}
+
+function searchChanged() {
+  // An edit invalidates the old answer even before the debounced request goes
+  // out. The generation check in onMessage handles answers already in flight.
+  searchSent = 0;
+  searchMatches = localMatches(query);
+  wallScroll = wallClamp(wallScroll);
+  invalidateSheet();
+  requestPaint();
+  if (searchTimer !== null) clearTimeout(searchTimer);
+  searchTimer = null;
+  if (!queryTerms(query).length) {
+    setSearchPending(false);
+    return;
+  }
+  setSearchPending(true);
+  // Filename and already-loaded-caption matches are immediate. Wait briefly
+  // before reading every file's header, so a typing burst is one scan rather
+  // than one scan per keystroke.
+  searchTimer = setTimeout(function () {
+    searchTimer = null;
+    if (!queryTerms(query).length) {
+      setSearchPending(false);
+      return;
+    }
+    sendSearch();
+  }, SEARCH_DELAY);
+}
+
+function sendSearch() {
+  var generation = ++searchGeneration;
+  searchSent = generation;
+  var sent = send({
+    type: 'search',
+    q: query,
+    generation: generation
+  });
+  if (!sent) searchSent = 0;
+  setSearchPending(sent);
+}
+
+function requestSearch() {
+  if (searchTimer !== null) clearTimeout(searchTimer);
+  searchTimer = null;
+  searchSent = 0;
+  if (!queryTerms(query).length) {
+    setSearchPending(false);
+    return;
+  }
+  sendSearch();
+}
+
+function onSearchInput() {
+  if (!searchBox) return;
+  // The query has not changed yet, so this clamps against the old wall order.
+  catchScroll();
+  query = searchBox.value;
+  touchedAt = now();
+  searchChanged();
+}
+
+function onSearchChange() {
+  onSearchInput();
+  requestSearch();
+}
+
+function onSearchKeyDown(event) {
+  if (event.key !== 'Enter') return;
+  if (event.preventDefault) event.preventDefault();
+  onSearchChange();
 }
 
 // ---------------------------------------------------------------
@@ -625,8 +840,18 @@ function drawOverlays() {}
 // to hide, so the × goes away with the glass rather than sitting there asking
 // a question nothing can answer. Written only when it changes, like the plate.
 function renderChrome() {
-  var off = browsing();
-  if (hideButton.hidden !== off) hideButton.hidden = off;
+  var wall = browsing();
+  if (hideButton.hidden !== wall) hideButton.hidden = wall;
+  if (wallControls) {
+    if (wallControls.hidden !== !wall) wallControls.hidden = !wall;
+    var height = stripH() + 'px';
+    if (wallControls.style.height !== height) wallControls.style.height = height;
+  }
+  // The select is the one place the active order is shown. The canvas no
+  // longer paints a sort word along the bottom of the wall.
+  if (wall && sortBox && sortBox.value !== SORTS[sort]) {
+    sortBox.value = SORTS[sort];
+  }
 }
 
 // The info plate: the photo's file name, where this display thinks it
@@ -642,7 +867,7 @@ function renderInfo() {
   if (hidden) return;
   var lines = [
     names[current()] || '(no photo)',
-    (view.index + 1) + ' of ' + count() + ' \u2022 ' + SORTS[sort] +
+    (view.index + 1) + ' of ' + count() +
       (view.pausedUntil > now()
         ? ' \u2022 paused'
         : ' \u2022 ' + Math.round(view.interval_ms / 1000) + 's'),
@@ -709,7 +934,7 @@ function tick() {
   // alone closes exactly the way a spread would have closed it. Checked
   // only when the wall is settled: a wall still moving is a wall somebody
   // has only just let go of, and it should finish wherever it was going.
-  if (atWall() && touchedAt !== 0 &&
+  if (atWall() && !searchPending && touchedAt !== 0 &&
       t - touchedAt >= Math.max(view.pause_ms, BROWSE_MIN)) {
     closeWall();
   }
@@ -1027,17 +1252,17 @@ function dropGestures() {
 // the rows on screen, and nothing else.
 // ---------------------------------------------------------------
 
-// How much of the bottom of the wall belongs to the sort word. It is the
-// only chrome the wall carries, and it is a tap target rather than a label,
-// so it gets a height a thumb can land on instead of a line of text.
+// How much of the bottom of the wall belongs to the HTML controls. The
+// canvas reserves the strip so tiles never scroll underneath the search and
+// sort widgets; the controls themselves are not baked into the sheet.
 function stripH() {
   return Math.max(34, Math.round(H * 0.07));
 }
 
 // How much wall the glass has to show: two whole rows, and a quarter of the
 // row after them. The quarter is not decoration. A wall whose last visible
-// row ends exactly at the sort strip looks like a wall that stops there, and
-// the half tile is the thing that tells a person to drag.
+// row ends exactly at the controls strip looks like a wall that stops there,
+// and the half tile is the thing that tells a person to drag.
 var WALL_ROWS = 2.25;
 
 // Everything the wall is laid out inside: the glass, above the strip.
@@ -1101,7 +1326,7 @@ function wallStepX() {
 // How far down the wall goes: every row the order needs, with a pad above the
 // first and below the last.
 function wallHeight() {
-  var rows = Math.ceil(count() / wallCols());
+  var rows = Math.ceil(wallCount() / wallCols());
   return wallPad() + rows * wallStep();
 }
 
@@ -1171,9 +1396,25 @@ function scrollWall(from, to, ms) {
 // scrolled, so a photo already on the glass leaves the wall exactly where it
 // was.
 function showCurrent() {
-  if (count() === 0) return;
-  var rows = Math.ceil(count() / wallCols());
-  var row = Math.min(Math.floor(view.index / wallCols()), rows - 1);
+  var list = wallOrder();
+  if (!list.length) {
+    wallScroll = 0;
+    invalidateSheet();
+    return;
+  }
+  // A filtered wall has its own positions. If the slideshow's photo is not
+  // one of the matches, start at the first result rather than pointing at a
+  // cell that does not exist.
+  var position = -1;
+  for (var i = 0; i < list.length; i++) {
+    if (list[i] === current()) {
+      position = i;
+      break;
+    }
+  }
+  if (position < 0) position = 0;
+  var rows = Math.ceil(list.length / wallCols());
+  var row = Math.min(Math.floor(position / wallCols()), rows - 1);
   var top = wallPad() + row * wallStep();
   var bottom = top + wallTile();
   var y = wallScroll;
@@ -1196,8 +1437,9 @@ function showCurrent() {
 // the glass this instant, which is the same arithmetic a tap is answered with.
 function cells() {
   var out = [];
+  var list = wallOrder();
   var cols = wallCols();
-  if (count() === 0) return out;
+  if (!list.length) return out;
   var pad = wallPad();
   var gap = wallGap();
   var tile = wallTile();
@@ -1205,7 +1447,7 @@ function cells() {
   var stepX = wallStepX();
   var box = wallBox();
   var y = scrollNow();
-  var rows = Math.ceil(count() / cols);
+  var rows = Math.ceil(list.length / cols);
   var first = clamp(Math.floor((y - pad - tile) / step), 0, rows - 1);
   var last = clamp(Math.ceil((y + box - pad) / step), 0, rows - 1);
   for (var r = first; r <= last; r++) {
@@ -1213,9 +1455,9 @@ function cells() {
     if (top >= box || top + tile <= 0) continue;
     for (var c = 0; c < cols; c++) {
       var i = r * cols + c;
-      if (i >= count()) break;
+      if (i >= list.length) break;
       out.push({
-        id: at(i),
+        id: list[i],
         i: i,
         x: gap + c * stepX,
         y: top,
@@ -1275,10 +1517,9 @@ function askThumb(id) {
 // — the wall is mid-travel, and a bake in the middle of the move it is meant
 // to make cheap is the pause you feel.
 //
-// Photograph names are deliberately not in here: the wall is photographs, and
-// the name of the one you are on is what the plate is for. The one word it
-// does carry is the sort, along the bottom. A photo whose small copy has not
-// arrived is black until the next bake.
+// Photograph names and the active sort are deliberately not in here: the wall
+// is photographs, and the HTML controls above the strip carry the widgets.
+// A photo whose small copy has not arrived is black until the next bake.
 function bake() {
   sheetCells = cells();
   if (!sheet) sheet = document.createElement('canvas');
@@ -1313,25 +1554,28 @@ function bake() {
       askThumb(cell.id);
       continue;
     }
-    sg.fillStyle = '#0b0b0b';
+    sg.fillStyle = '#000000';
     sg.fillRect(cell.x, cell.y, cell.w, cell.h);
     var r = fitRect(frame, cell.x, cell.y, cell.w, cell.h);
     sg.drawImage(frame, snap(r.x), snap(r.y), r.w, r.h);
   }
-  // The strip the sort word sits in, laid down opaque over whatever tile a
-  // scroll has run half into it. The wall scrolls under this band rather than
-  // stopping at it, which is what tells a person there is more library below.
+  // The controls strip is opaque so a tile scrolling underneath it cannot
+  // show through the HTML widgets. There is deliberately no canvas label:
+  // the select shows the active order, and the search field shows the query.
   sg.fillStyle = '#000000';
   sg.fillRect(0, wallBox(), W, stripH());
-  // The sort, which is the only word on the wall and doubles as the control
-  // that changes it: `chooseAt` reads a tap here before it reads a cell.
-  // Baked rather than drawn per frame so a pinch never lays out text.
-  sg.fillStyle = '#6a6a6a';
-  sg.font = Math.max(12, Math.round(Math.min(W, H) / 42)) +
-    'px system-ui, sans-serif';
-  sg.textAlign = 'center';
-  sg.textBaseline = 'middle';
-  sg.fillText(SORTS[sort], W / 2, H - stripH() / 2);
+  if (queryTerms(query).length && wallCount() === 0) {
+    sg.fillStyle = '#6a6a6a';
+    sg.font = Math.max(12, Math.round(Math.min(W, H) / 42)) +
+      'px system-ui, sans-serif';
+    sg.textAlign = 'center';
+    sg.textBaseline = 'middle';
+    sg.fillText(
+      searchPending ? 'Searching…' : 'No matching photos',
+      W / 2,
+      wallBox() / 2
+    );
+  }
   sheetDirty = false;
 }
 
@@ -1431,20 +1675,17 @@ function placeAt(x, y) {
   var row = Math.floor(dy / wallStep());
   if (dy - row * wallStep() > tile) return -1;
   var i = row * cols + col;
-  return i < count() ? i : -1;
+  return i < wallCount() ? i : -1;
 }
 
-// What a tap landed on: the sort strip first, then the cell. A band and a
-// handful of divisions, on a gesture that happens when a person decides
-// something.
+// What a tap landed on. The bottom strip belongs to the HTML controls, not
+// to the canvas; a tap there is deliberately not a sort gesture.
 function chooseAt(x, y) {
-  if (y >= wallBox()) {
-    nextSort();
-    return;
-  }
+  if (y >= wallBox()) return;
   var i = placeAt(x, y);
   if (i < 0) return;
-  openCell(at(i));
+  var list = wallOrder();
+  if (i < list.length) openCell(list[i]);
 }
 
 // ---------------------------------------------------------------
@@ -1793,6 +2034,7 @@ function onWelcome(msg) {
     thumbs.clear();
     view.index = 0;
   }
+  searchMatches = localMatches(query);
   // Wants in flight on the old socket will never answer, so everything
   // is askable again — small copies included, since a restart is also how
   // a thumbnail folder appears and disappears.
@@ -1808,6 +2050,9 @@ function onWelcome(msg) {
   dropGestures();
   requestPaint();
   prefetch();
+  // A reconnect keeps the field's query, but the old socket's search answer
+  // belongs to the old listing. Ask the new one for a fresh complete answer.
+  requestSearch();
 }
 
 // A photo left the library. The place it held is gone and every place after
@@ -1884,6 +2129,22 @@ function onMessage(text) {
   if (msg.type === 'welcome') onWelcome(msg);
   else if (msg.type === 'removed') onRemoved(msg.id);
   else if (msg.type === 'thumb') onThumb(msg.id);
+  else if (
+    msg.type === 'search' && msg.q === query &&
+    msg.generation === searchSent
+  ) {
+    searchSent = 0;
+    // Stop any coast against the old result set before replacing it.
+    catchScroll();
+    setSearchPending(false);
+    touchedAt = now();
+    searchMatches = {};
+    var ids = msg.ids || [];
+    for (var i = 0; i < ids.length; i++) searchMatches[ids[i]] = true;
+    wallScroll = wallClamp(wallScroll);
+    invalidateSheet();
+    requestPaint();
+  }
 }
 
 // ---------------------------------------------------------------
@@ -1904,6 +2165,8 @@ function connect() {
     // draw. The place is kept: the page never reloaded, so the photo on
     // the glass is still the right one.
     loaded = false;
+    searchSent = 0;
+    setSearchPending(false);
     requestPaint();
     // A frame on a wall runs for months: reconnect without being asked.
     setTimeout(connect, 1000);
@@ -2181,6 +2444,13 @@ function clamp(v, lo, hi) {
 }
 
 function onKeyDown(event) {
+  // Typing in the wall's controls is not a slideshow gesture. In particular,
+  // Escape must clear the field rather than close the wall, and Return must
+  // not page through the photos behind the keyboard.
+  var target = event.target;
+  var tag = target && target.tagName ? target.tagName.toUpperCase() : '';
+  if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' ||
+      tag === 'OPTION') return;
   if (event.key === 'Escape') {
     // The keyboard half of the pinch. Two fingers are the natural way in
     // and there is no keyboard equivalent of a second finger, and `Esc` is
@@ -2287,6 +2557,13 @@ window.addEventListener('orientationchange', function () {
 });
 window.addEventListener('keydown', onKeyDown);
 hideButton.addEventListener('click', onHideClick, false);
+if (searchBox) {
+  searchBox.addEventListener('input', onSearchInput, false);
+  searchBox.addEventListener('change', onSearchChange, false);
+  searchBox.addEventListener('search', onSearchInput, false);
+  searchBox.addEventListener('keydown', onSearchKeyDown, false);
+}
+if (sortBox) sortBox.addEventListener('change', onSortChange, false);
 // A wall display wakes up mid-slide: repaint whatever we already hold
 // instead of waiting for the next photo.
 document.addEventListener('visibilitychange', function () {

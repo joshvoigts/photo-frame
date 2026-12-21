@@ -6,6 +6,7 @@ mod gallery;
 mod icon;
 mod library;
 mod protocol;
+mod search;
 mod thumb;
 mod ws;
 
@@ -16,7 +17,7 @@ use crate::thumb::{Demand, Maker};
 use crate::ws::handle_connection;
 use std::{fs, io, sync::Arc};
 use tokio::net::TcpListener;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 use tokio::task;
 use tokio::time::{interval, MissedTickBehavior};
 
@@ -180,12 +181,16 @@ async fn main() -> io::Result<()> {
     });
   }
 
+  // Caption scans are explicit and coalesced per display. One shared permit
+  // keeps a room full of displays from multiplying the same disk I/O.
+  let search_permits = Arc::new(Semaphore::new(1));
   while let Ok((stream, _)) = listener.accept().await {
     tokio::spawn(handle_connection(
       stream,
       gallery.clone(),
       thumbs.clone(),
       demand.clone(),
+      search_permits.clone(),
     ));
   }
   Ok(())

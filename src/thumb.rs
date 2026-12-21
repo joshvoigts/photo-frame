@@ -59,7 +59,7 @@
 //!
 //! ## What it costs, said plainly
 //!
-//! This is the one place the frame looks inside a photograph. Everything else
+//! This is the one place the frame decodes a photograph. Everything else
 //! about serving is a file read, which is why serving needed no thread of its
 //! own; here there is a decode, a rescale and an encode. All three are off the
 //! socket, on a blocking thread. One photograph at a time, deliberately: a frame

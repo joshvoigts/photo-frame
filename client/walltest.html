@@ -49,6 +49,14 @@
   </p>
 
   <canvas id="photo"></canvas>
+  <div id="wall-controls" hidden>
+    <input id="search" type="search">
+    <select id="sort-select">
+      <option value="shuffle">Shuffle</option>
+      <option value="oldest">Oldest first</option>
+      <option value="newest">Newest first</option>
+    </select>
+  </div>
   <button id="hide" type="button">&times;</button>
   <div id="info" hidden></div>
 
@@ -161,6 +169,15 @@
         names[i] = nameOf(i);
       }
       sort = 0;
+      query = '';
+      searchMatches = null;
+      searchPending = false;
+      searchGeneration = 0;
+      searchSent = 0;
+      if (searchTimer !== null) clearTimeout(searchTimer);
+      searchTimer = null;
+      if (searchBox) searchBox.value = '';
+      if (sortBox) sortBox.value = SORTS[sort];
       cache.clear();
       thumbs.clear();
       metas.clear();
@@ -854,7 +871,7 @@
     // The tap and the tile are the same arithmetic run twice, forwards and
     // back: the middle of every cell has to answer for that cell's photo, at
     // every place the wall has been scrolled to. Only cells whose middle is
-    // above the sort strip count — the strip is a control, and it lies over the
+    // above the controls strip count — the strip is a control, and it lies over the
     // slack row on purpose.
     (function () {
       var bad = [];
@@ -898,7 +915,7 @@
     bake();
     check('nothing is held to begin with', cache.size, 0);
     // The deepest tile that is properly on the glass, not the slack row the
-    // wall keeps painted under the sort strip.
+    // wall keeps painted under the controls strip.
     var deep = null;
     for (var d = 0; d < sheetCells.length; d++) {
       if (sheetCells[d].y + sheetCells[d].h / 2 < wallBox()) deep = sheetCells[d];
@@ -944,19 +961,99 @@
       check('no tile is outlined on the wall', stroked, 0);
     })();
 
-    // The word along the bottom is the sort, and the sort control.
+    // The select is the sort control and the only place the active order is
+    // shown. The old canvas strip is not a hidden second control.
     reset(20, 10);
     zoom = 1;
     bake();
-    chooseAt(W / 2, H - 2);
-    check('the strip changes the order', sort, 1);
+    sortBox.value = 'oldest';
+    onSortChange();
+    check('the select changes the order', sort, 1);
     check('on the same photo', current(), 10);
     check('and the wall is repainted with it', sheetDirty, true);
-    chooseAt(W / 2, H - 2);
-    check('again is the third order', sort, 2);
-    chooseAt(W / 2, H - 2);
+    sortBox.value = 'newest';
+    onSortChange();
+    check('the third order is selectable', sort, 2);
+    sortBox.value = 'shuffle';
+    onSortChange();
     check('and wraps back to the one the server sent', sort, 0);
     check('still on the same photo', current(), 10);
+    chooseAt(W / 2, H - 2);
+    check('the controls strip does not change the order', sort, 0);
+
+    // A sort or a new query can arrive while the wall is still coasting. Stop
+    // that motion against the old list before the new list changes its bounds.
+    reset(200, 0);
+    zoom = 1;
+    wallScroll = 10;
+    wallGlide = { from: 10, to: wallMax(), at: now() - 100, ms: 1000 };
+    setSort(1);
+    check('sorting stops an old coast', wallGlide, null);
+    check('sorting leaves a valid scroll', wallScroll <= wallMax(), true);
+
+    reset(200, 0);
+    zoom = 1;
+    wallScroll = 10;
+    wallGlide = { from: 10, to: wallMax(), at: now() - 100, ms: 1000 };
+    searchBox.value = nameOf(7);
+    onSearchInput();
+    check('searching stops an old coast', wallGlide, null);
+    check('searching leaves a valid scroll', wallScroll <= wallMax(), true);
+
+    // Searching filters only the wall, not the slideshow's complete order or
+    // its current photo. The server response replaces the local name matches,
+    // and an answer for an older query is ignored.
+    same('quoted phrases stay one grep term',
+      queryTerms('"harbour bridge" DUSK'), ['harbour bridge', 'dusk']);
+    same('an escaped space stays in a term',
+      queryTerms('harbour\\ bridge'), ['harbour bridge']);
+    same('an apostrophe in a word stays literal',
+      queryTerms("child's"), ["child's"]);
+    same('phrase whitespace is normalized like grep',
+      queryTerms('"  sand   dusk  "'), ['sand dusk']);
+    same('whitespace-only phrases disappear',
+      queryTerms('"   "'), []);
+    reset(20, 10);
+    query = nameOf(7);
+    searchMatches = localMatches(query);
+    same('a name search leaves only its photo on the wall', wallOrder(), [7]);
+    check('the slideshow still has the whole library', count(), 20);
+    check('and keeps its current photo', current(), 10);
+    query = 'caption';
+    searchMatches = localMatches(query);
+    searchPending = true;
+    searchGeneration = 1;
+    searchSent = 1;
+    onMessage(JSON.stringify({
+      type: 'search', q: 'caption', generation: 1, ids: [7]
+    }));
+    check('a completed search clears the pending state', searchPending, false);
+    same('a server caption match fills the wall', wallOrder(), [7]);
+    onMessage(JSON.stringify({
+      type: 'search', q: 'older', generation: 1, ids: [8]
+    }));
+    same('an older query answer is ignored', wallOrder(), [7]);
+    searchGeneration = 2;
+    searchSent = 2;
+    onMessage(JSON.stringify({
+      type: 'search', q: 'caption', generation: 1, ids: [8]
+    }));
+    same('an older request generation is ignored', wallOrder(), [7]);
+    searchSent = 0;
+    query = 'no such photo';
+    searchMatches = localMatches(query);
+    same('a query with no matches empties the wall', wallOrder(), []);
+    query = '';
+    searchMatches = localMatches(query);
+    same('clearing the query restores every photo', wallOrder(), ids(20));
+
+    zoom = 0;
+    renderChrome();
+    check('the controls are hidden on a photo', wallControls.hidden, true);
+    zoom = 1;
+    renderChrome();
+    check('the controls appear on the wall', wallControls.hidden, false);
+    check('the select shows the active order', sortBox.value, SORTS[sort]);
 
     // The two name orders, checked as orderings rather than against a named
     // photo: the fixtures' names are `p0.jpg`, `p1.jpg`, `p10.jpg` in that

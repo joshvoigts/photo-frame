@@ -11,15 +11,18 @@ publish = false
 # four formats the scan takes, and only what is needed to decode them and
 # write a JPEG out: no default features, so no TIFF, no HDR, no extra
 # decoders for formats this frame would not walk into a library in the first
-# place. This is the frame's one dependency that looks at the inside of a
-# photograph rather than handing over its bytes, and `src/thumb.rs` is the
-# only thing that uses it.
+# place. This is the frame's one dependency that decodes pixels rather than
+# handing over its bytes, and `src/thumb.rs` is the only thing that uses it.
 image = { version = "0.25", default-features = false, features = [
   "jpeg",
   "png",
   "gif",
   "webp",
 ] }
+# The same EXIF reader photo-collect uses, so a caption search sees the
+# ImageDescription and provenance packet written by the ingest. It is only
+# invoked for an explicit tile-view search, never while serving a photograph.
+kamadak-exif = "0.6"
 futures-channel = "0.3"
 futures-util = "0.3"
 serde = { version = "1", features = ["derive"] }

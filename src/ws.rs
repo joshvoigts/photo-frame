@@ -10,7 +10,7 @@ use std::{
 };
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::{watch, Mutex, Semaphore};
 use tokio::{fs, task};
 use tokio_tungstenite::tungstenite::{
   handshake::derive_accept_key,
@@ -79,6 +79,7 @@ pub async fn handle_connection(
   gallery: Arc<Mutex<Gallery>>,
   thumbs: Option<PathBuf>,
   demand: Arc<Demand>,
+  search_permits: Arc<Semaphore>,
 ) {
   let peer = match stream.peer_addr() {
     Ok(addr) => addr.to_string(),
@@ -93,8 +94,15 @@ pub async fn handle_connection(
   };
   match request_path(&head) {
     Some(path) if path == b"/ws" => {
-      let _ =
-        handle_ws(stream, &head[..], &peer, gallery, demand).await;
+      let _ = handle_ws(
+        stream,
+        &head[..],
+        &peer,
+        gallery,
+        demand,
+        search_permits,
+      )
+      .await;
     }
     Some(path) => {
       println!("{peer} {}", String::from_utf8_lossy(path));
@@ -160,6 +168,7 @@ async fn handle_ws(
   peer: &str,
   gallery: Arc<Mutex<Gallery>>,
   demand: Arc<Demand>,
+  search_permits: Arc<Semaphore>,
 ) -> io::Result<()> {
   let Some(key) = header_value(head, b"Sec-WebSocket-Key") else {
     // Not an upgrade request at all.
@@ -181,7 +190,7 @@ async fn handle_ws(
   let ws =
     WebSocketStream::from_raw_socket(stream, Role::Server, None)
       .await;
-  client_loop(ws, gallery, demand).await;
+  client_loop(ws, gallery, demand, search_permits).await;
   println!("{peer} websocket closed");
   Ok(())
 }
@@ -238,6 +247,74 @@ fn origin_is_this_host(head: &[u8]) -> bool {
   eq_ignore_case_ascii(authority, host)
 }
 
+#[derive(Clone)]
+struct SearchRequest {
+  q: String,
+  generation: u64,
+}
+
+fn generation_is_latest(
+  rx: &watch::Receiver<Option<SearchRequest>>,
+  generation: u64,
+) -> bool {
+  rx.borrow().as_ref().map(|current| current.generation)
+    == Some(generation)
+}
+
+/// Coalesce searches for one socket into one worker. A watch slot holds only
+/// the newest request, while the shared semaphore bounds actual library scans
+/// across all sockets. Generations are checked before and after the blocking
+/// read so a superseded request never sends an answer.
+fn spawn_search_worker(
+  gallery: Arc<Mutex<Gallery>>,
+  tx: UnboundedSender<Message>,
+  permits: Arc<Semaphore>,
+  mut rx: watch::Receiver<Option<SearchRequest>>,
+) {
+  task::spawn(async move {
+    while rx.changed().await.is_ok() {
+      if tx.is_closed() {
+        return;
+      }
+      let request = match rx.borrow().clone() {
+        Some(request) => request,
+        None => continue,
+      };
+      let generation = request.generation;
+      let permit = match permits.clone().acquire_owned().await {
+        Ok(permit) => permit,
+        Err(_) => return,
+      };
+      if !generation_is_latest(&rx, generation) || tx.is_closed() {
+        continue;
+      }
+      let photos = gallery.lock().await.search_photos();
+      if !generation_is_latest(&rx, generation) || tx.is_closed() {
+        continue;
+      }
+      let result = task::spawn_blocking(move || {
+        // Keep the permit in the blocking task, so it is held for the whole
+        // scan and released even if the task unwinds.
+        let _permit = permit;
+        let ids = crate::search::find(&photos, &request.q);
+        (request.q, ids)
+      })
+      .await;
+      if !generation_is_latest(&rx, generation) || tx.is_closed() {
+        continue;
+      }
+      let (q, ids) = match result {
+        Ok(result) => result,
+        Err(err) => {
+          eprintln!("search task failed: {err}");
+          continue;
+        }
+      };
+      let _ = tx.unbounded_send(protocol::search(q, ids, generation));
+    }
+  });
+}
+
 /// Runs the read/write loops for one connected display.
 ///
 /// Everything a display asks for is answered from here: the server keeps
@@ -250,6 +327,7 @@ async fn client_loop(
   ws: WebSocketStream<TcpStream>,
   gallery: Arc<Mutex<Gallery>>,
   demand: Arc<Demand>,
+  search_permits: Arc<Semaphore>,
 ) {
   let (write, mut read) = ws.split();
   let (tx, rx) = unbounded::<Message>();
@@ -258,6 +336,18 @@ async fn client_loop(
   // Joining hands the gallery our outbound channel and sends the
   // welcome; everything the client receives is written from here.
   gallery.lock().await.join(tx.clone());
+
+  // A watch slot, rather than a queue of tasks, makes a typing burst one
+  // pending search. The worker is detached; closing the socket closes the
+  // sender and lets it exit after any already-running scan finishes.
+  let (search_tx, search_rx) =
+    watch::channel::<Option<SearchRequest>>(None);
+  spawn_search_worker(
+    gallery.clone(),
+    tx.clone(),
+    search_permits,
+    search_rx,
+  );
 
   let inbound = async {
     while let Some(item) = read.next().await {
@@ -280,6 +370,10 @@ async fn client_loop(
           // this under the same lock preserves hide order across connections.
           let listing = gallery.listing();
           demand.reload(&listing);
+        }
+        Some(ClientMsg::Search { q, generation }) => {
+          let _ =
+            search_tx.send(Some(SearchRequest { q, generation }));
         }
         None => {}
       }
@@ -1122,6 +1216,56 @@ mod tests {
       "reloading the listing revokes the old tile: {removed:?}"
     );
 
+    std::fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[tokio::test(flavor = "current_thread")]
+  async fn search_worker_coalesces_and_drops_superseded_requests() {
+    use crate::library::Library;
+    use futures_util::StreamExt;
+    use std::time::Duration;
+
+    let dir = scratch("search-worker");
+    touch(&dir, "first.jpg");
+    touch(&dir, "second.jpg");
+    let library = Library::scan(&dir, 1).unwrap();
+    let gallery = Arc::new(Mutex::new(Gallery::new(
+      library,
+      dir.join("exclude"),
+      1,
+      Duration::from_secs(1),
+      Duration::from_secs(1),
+      false,
+    )));
+    let (tx, mut rx) = unbounded::<Message>();
+    let (search_tx, search_rx) =
+      watch::channel::<Option<SearchRequest>>(None);
+    let permits = Arc::new(Semaphore::new(1));
+    // Hold the only permit until both requests are queued. The worker must
+    // coalesce them rather than scan and answer the first one.
+    let held = permits.clone().acquire_owned().await.unwrap();
+    spawn_search_worker(gallery, tx, permits, search_rx);
+    search_tx
+      .send(Some(SearchRequest {
+        q: "first".into(),
+        generation: 1,
+      }))
+      .unwrap();
+    search_tx
+      .send(Some(SearchRequest {
+        q: "second".into(),
+        generation: 2,
+      }))
+      .unwrap();
+    drop(held);
+
+    let message = rx.next().await.unwrap();
+    let text = message.to_text().unwrap();
+    assert!(text.contains("\"generation\":2"), "{text}");
+    assert!(text.contains("\"q\":\"second\""), "{text}");
+    assert!(!text.contains("\"q\":\"first\""), "{text}");
+
+    drop(search_tx);
     std::fs::remove_dir_all(&dir).unwrap();
   }
 }

@@ -74,6 +74,14 @@ pub enum ServerMsg {
   /// its own list and drops that one entry.
   #[serde(rename = "removed")]
   Removed { id: u32 },
+  /// The complete answer to a tile-view keyword search. `q` and `generation`
+  /// identify the request so a slower response cannot replace a newer one.
+  #[serde(rename = "search")]
+  Search {
+    q: String,
+    ids: Vec<u32>,
+    generation: u64,
+  },
   /// A small copy now exists that did not a moment ago.
   ///
   /// Only the frame's own generator sends this, and it is the reason that
@@ -101,6 +109,10 @@ pub enum ClientMsg {
   /// decides which file that is.
   #[serde(rename = "hide")]
   Hide { id: u32 },
+  /// Find photos whose names or EXIF captions contain every word in
+  /// `q`. The client supplies a generation to order concurrent requests.
+  #[serde(rename = "search")]
+  Search { q: String, generation: u64 },
 }
 
 pub fn encode(msg: &ServerMsg) -> Message {
@@ -113,6 +125,11 @@ pub fn welcome(state: Welcome) -> Message {
 
 pub fn removed(id: u32) -> Message {
   encode(&ServerMsg::Removed { id })
+}
+
+/// A completed keyword search, tagged with the request that produced it.
+pub fn search(q: String, ids: Vec<u32>, generation: u64) -> Message {
+  encode(&ServerMsg::Search { q, ids, generation })
 }
 
 /// A small copy landed. See [`ServerMsg::Thumb`].
@@ -150,6 +167,27 @@ mod tests {
       parse_client_msg("{\"type\":\"hide\",\"id\":2}"),
       Some(ClientMsg::Hide { id: 2 })
     );
+  }
+
+  #[test]
+  fn parses_a_search_and_echoes_its_request() {
+    assert_eq!(
+      parse_client_msg(
+        "{\"type\":\"search\",\"q\":\"sand dusk\",\"generation\":7}"
+      ),
+      Some(ClientMsg::Search {
+        q: "sand dusk".into(),
+        generation: 7
+      })
+    );
+    let text = search("sand dusk".into(), vec![4, 9], 7)
+      .to_text()
+      .unwrap()
+      .to_string();
+    assert!(text.contains("\"type\":\"search\""));
+    assert!(text.contains("\"q\":\"sand dusk\""));
+    assert!(text.contains("\"ids\":[4,9]"));
+    assert!(text.contains("\"generation\":7"));
   }
 
   /// The wire speaks ids, and an old page still saying `index` must be

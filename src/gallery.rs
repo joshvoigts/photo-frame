@@ -1,4 +1,4 @@
-use crate::library::Library;
+use crate::library::{Library, SearchPhoto};
 use crate::protocol::{self, Entry, Welcome};
 use futures_channel::mpsc::UnboundedSender;
 use std::{
@@ -71,6 +71,12 @@ impl Gallery {
   /// The current listing, including removals made by `hide`.
   pub fn listing(&self) -> Vec<(u32, String)> {
     self.library.listing()
+  }
+
+  /// Photos for a search snapshot, in the same stable id order as the
+  /// welcome.
+  pub fn search_photos(&self) -> Vec<SearchPhoto> {
+    self.library.search_photos()
   }
 
   /// Path of the photo with this id, or None when no photo answers to it —
