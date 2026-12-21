@@ -8,7 +8,7 @@ use std::{
   path::{Path, PathBuf},
   sync::Arc,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, Semaphore};
 use tokio::{fs, task};
@@ -274,7 +274,12 @@ async fn client_loop(
           want(&tx, &gallery, &permits, id).await;
         }
         Some(ClientMsg::Hide { id }) => {
-          gallery.lock().await.hide(id);
+          let mut gallery = gallery.lock().await;
+          gallery.hide(id);
+          // Keep the name-based thumbnail gate in step with the gallery. Doing
+          // this under the same lock preserves hide order across connections.
+          let listing = gallery.listing();
+          demand.reload(&listing);
         }
         None => {}
       }
@@ -387,30 +392,51 @@ async fn serve_static(
 /// left then has to resolve to a file the scan would have called a
 /// photograph, inside that folder and nowhere else.
 ///
+/// **A tile is sent only for a photo in `final/`.** What this server scans is `final/`
+/// alone, and the names it handed to a display are the ones this route answers for.
+/// A small copy sitting in `thumbs/` whose photograph is not in that scan — an
+/// exclusion, an orphan a move left behind, a file somebody put there by hand — is a
+/// 404. What makes a photo hidden is whether it stands in `final/`, and that decision
+/// belongs to the listing rather than to whether a tile exists; the cache is allowed
+/// to be complete about a photograph nobody may draw.
+///
 /// A copy that is not there is a 404 and nothing more — a tile cannot wait for
 /// a decode — but it is also noted as demand. That is the only way a wall,
 /// which asks for copies by name and never says it is a wall, can tell the
 /// generator where to work next.
-async fn serve_thumb(
-  stream: &mut TcpStream,
+///
+/// Generic over the writer because the route only ever writes a response, and the
+/// test for the gate wants an in-memory stream rather than a socket.
+async fn serve_thumb<S>(
+  stream: &mut S,
   relative: &[u8],
   thumbs: &Option<PathBuf>,
   demand: &Demand,
-) -> io::Result<()> {
+) -> io::Result<()>
+where
+  S: AsyncWrite + Unpin,
+{
   let Some(dir) = thumbs else {
     return serve_404(stream).await;
   };
   let Some(name) = requested_name(relative) else {
     return serve_404(stream).await;
   };
+  // The gate, before any filesystem work: only the keeper's own spelling or the
+  // registered `.jpg` spelling is allowed. The map is rebuilt from `final/` after
+  // a hide, so a tile whose photograph is no longer listed is never sent.
+  if !demand.knows(&name) {
+    return serve_404(stream).await;
+  }
+  // The `.jpg` name the frame would have written this copy under, for a keeper that
+  // is not a JPEG; for every JPEG it is the name already tried. This is only a
+  // filesystem fallback, never an additional authorization alias.
+  let other = crate::library::thumb_name(&name);
   let mut path = thumb_path(dir, &name).await;
   if path.is_none() {
-    // The `.jpg` name the frame would have written this copy under, for a
-    // keeper that is not a JPEG. Not tried when it is the name already tried,
-    // which it is for every JPEG — and a miss is the common case while a
-    // library is still being caught up, so the second resolve would be the
-    // whole cost of a refusal, paid per tile per rebake.
-    let other = crate::library::thumb_name(&name);
+    // Not tried when it is the name already tried, which it is for every JPEG — and a
+    // miss is the common case while a library is still being caught up, so the second
+    // resolve would be the whole cost of a refusal, paid per tile per rebake.
     if other != name {
       path = thumb_path(dir, &other).await;
     }
@@ -559,7 +585,10 @@ fn static_route(path: &[u8]) -> Option<(&'static str, &'static str)> {
   }
 }
 
-async fn serve_404(stream: &mut TcpStream) -> io::Result<()> {
+async fn serve_404<S>(stream: &mut S) -> io::Result<()>
+where
+  S: AsyncWrite + Unpin,
+{
   write_http_response(
     stream,
     "404 Not Found",
@@ -576,13 +605,16 @@ async fn serve_404(stream: &mut TcpStream) -> io::Result<()> {
 /// beside it, because a body here is a photograph: assembling the two is a
 /// multi-megabyte copy on the way out, and `Connection: close` means there
 /// is no pipelined response waiting behind it for the difference to matter.
-async fn write_http_response(
-  stream: &mut TcpStream,
+async fn write_http_response<S>(
+  stream: &mut S,
   status: &str,
   ctype: &str,
   body: &[u8],
   cache: &str,
-) -> io::Result<()> {
+) -> io::Result<()>
+where
+  S: AsyncWrite + Unpin,
+{
   let head = format!(
     "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: {cache}\r\nConnection: close\r\n\r\n",
     body.len(),
@@ -1017,5 +1049,79 @@ mod tests {
     // the last space, plus the ellipsis.
     let long = [0x41u8; 40];
     assert_eq!(first_bytes(&long).len(), 16 * 3 - 1 + 3);
+  }
+
+  /// The gate, over a real socket rather than over a helper: a tile whose photograph
+  /// is not in the listing is refused even though the bytes are sitting in `thumbs/`,
+  /// and both spellings of a photo that is in it are served.
+  #[tokio::test(flavor = "current_thread")]
+  async fn a_thumb_is_sent_only_for_a_photo_in_the_listing() {
+    /// One request, one response, read back as text. An in-memory pair rather than
+    /// a socket: the route writes a response and nothing else, so a duplex proves
+    /// the same thing without needing a listener.
+    async fn response(
+      thumbs: &Option<PathBuf>,
+      demand: &Demand,
+      name: &str,
+    ) -> String {
+      let (mut client, mut server) = tokio::io::duplex(4096);
+      serve_thumb(&mut server, name.as_bytes(), thumbs, demand)
+        .await
+        .unwrap();
+      drop(server);
+      let mut buf = Vec::new();
+      client.read_to_end(&mut buf).await.unwrap();
+      String::from_utf8(buf).unwrap()
+    }
+
+    let dir = scratch("thumb-gate");
+    // Canonical, because that is the spelling `main` hands down.
+    let thumbs = std::fs::canonicalize(&dir).unwrap();
+    touch(&thumbs, "keeper.jpg");
+    touch(&thumbs, "excluded.jpg");
+    // One photo the scan handed out, under a PNG name: its tile lives at the `.jpg`
+    // spelling, and either spelling has to pass the gate.
+    let demand = Demand::new(&[(0, "keeper.png".to_string())]);
+    let thumbs = Some(thumbs);
+
+    let ok = response(&thumbs, &demand, "keeper.jpg").await;
+    assert!(
+      ok.starts_with("HTTP/1.1 200 OK"),
+      "a photo in `final/` is served: {ok:?}"
+    );
+    let via_keeper = response(&thumbs, &demand, "keeper.png").await;
+    assert!(
+      via_keeper.starts_with("HTTP/1.1 200 OK"),
+      "the keeper's own spelling reaches the `.jpg` tile: {via_keeper:?}"
+    );
+    // The bytes exist, so only the gate can be what refuses them.
+    assert!(
+      thumbs.as_ref().unwrap().join("excluded.jpg").exists(),
+      "the fixture has to be a real file, or the test proves nothing"
+    );
+    let hidden = response(&thumbs, &demand, "excluded.jpg").await;
+    assert!(
+      hidden.starts_with("HTTP/1.1 404 Not Found"),
+      "a tile whose photo is not in `final/` is never sent: {hidden:?}"
+    );
+    let unknown = response(&thumbs, &demand, "nobody.jpg").await;
+    assert!(
+      unknown.starts_with("HTTP/1.1 404 Not Found"),
+      "an unknown name is refused the same way: {unknown:?}"
+    );
+    let alias = response(&thumbs, &demand, "keeper.jpeg").await;
+    assert!(
+      alias.starts_with("HTTP/1.1 404 Not Found"),
+      "an unregistered spelling is not an alias: {alias:?}"
+    );
+
+    demand.reload(&[]);
+    let removed = response(&thumbs, &demand, "keeper.jpg").await;
+    assert!(
+      removed.starts_with("HTTP/1.1 404 Not Found"),
+      "reloading the listing revokes the old tile: {removed:?}"
+    );
+
+    std::fs::remove_dir_all(&dir).unwrap();
   }
 }

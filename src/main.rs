@@ -127,6 +127,11 @@ async fn main() -> io::Result<()> {
   // The small-copy worker, if there is anywhere to write. See `src/thumb.rs`
   // for why this exists and why it holds no queue.
   if let Some(dir) = thumbs.clone() {
+    // A killed run leaves its temporary name behind for ever, because nothing looks
+    // for it and nothing else sweeps it. The frame's `.tmp` namespace is swept
+    // recursively at startup; a `.part` beside this folder belongs to another
+    // program and is not ours to clear.
+    thumb::sweep_temp(&dir);
     let gallery = gallery.clone();
     let demand = demand.clone();
     // Indexed by id, so the jobs can live behind an `Arc` and a sweep can be
@@ -144,10 +149,15 @@ async fn main() -> io::Result<()> {
           .await
         {
           Ok(found) => {
-            println!(
-              "  {} photo(s) without a small copy",
-              found.len()
-            );
+            // Silent once the folder is full: an hourly line saying zero is a journal
+            // that never says anything, and the heartbeat already says the server is
+            // alive. A hole that appears later is said when it is found.
+            if !found.is_empty() {
+              println!(
+                "  {} photo(s) without a small copy",
+                found.len()
+              );
+            }
             maker.reload(found);
           }
           Err(err) => {

@@ -68,6 +68,11 @@ impl Gallery {
     }
   }
 
+  /// The current listing, including removals made by `hide`.
+  pub fn listing(&self) -> Vec<(u32, String)> {
+    self.library.listing()
+  }
+
   /// Path of the photo with this id, or None when no photo answers to it —
   /// which is what a want for a photo that has just been hidden looks like,
   /// and is answered by silence rather than by a wrong file.

@@ -208,6 +208,10 @@ pub(crate) fn is_photo(path: &Path) -> bool {
 /// serving a copy have to agree on the name or the wall shows nothing and the
 /// log says nothing. A JPEG's copy is its keeper's own name — which is why the
 /// arrangement looks obvious until a PNG turns up.
+///
+/// A keeper in a subfolder is this frame's alone to name: `photo-collect`'s `final/`
+/// is flat and its fill pass does not recurse, so the two programs name a tile
+/// identically wherever collect can produce one.
 pub(crate) fn thumb_name(name: &str) -> String {
   // The folder stays; only the extension changes. `Path` could do this too and
   // would then hand back a separator for the host it ran on, which is not what
@@ -318,6 +322,32 @@ mod tests {
     let library = scan(&dir, 0).unwrap();
     assert_eq!(library.name(0), "trip/beach.jpg");
     fs::remove_dir_all(&dir).unwrap();
+  }
+
+  /// The name rule, as the two programs write it. The same table lives in
+  /// `photo-collect`'s `thumbs::tests`, and the two are meant to be kept in step: for
+  /// a flat `final/` a tile has one name or the wall is a folder of holes. A nested
+  /// keeper is the frame's alone — `photo-collect`'s `final/` is flat — and is
+  /// asserted here rather than there.
+  #[test]
+  fn the_tile_name_is_the_keepers_name_with_a_jpg_on_it() {
+    for (keeper, tile) in [
+      (
+        "20240714-143022_a1b2c3d4.jpg",
+        "20240714-143022_a1b2c3d4.jpg",
+      ),
+      (
+        "20240714-143022_a1b2c3d4-2.jpg",
+        "20240714-143022_a1b2c3d4-2.jpg",
+      ),
+      ("IMG_4000.png", "IMG_4000.jpg"),
+      ("IMG_4000.JPG", "IMG_4000.jpg"),
+      (".keep.jpg", ".keep.jpg"),
+      ("a photo with spaces.jpeg", "a photo with spaces.jpg"),
+    ] {
+      assert_eq!(thumb_name(keeper), tile, "{keeper}");
+    }
+    assert_eq!(thumb_name("trip/beach.png"), "trip/beach.jpg");
   }
 
   /// The layout is the entire exclusion, and this is the test that says so.

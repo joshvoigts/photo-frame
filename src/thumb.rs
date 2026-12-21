@@ -115,10 +115,14 @@ const HEAD: u64 = 256 * 1024;
 
 /// The biggest photograph this will decode, in pixels.
 ///
-/// A decoded RGBA bitmap is four bytes a pixel, so this is a 512MB ceiling on
-/// one generation: far above any camera, and low enough that a corrupt header
-/// claiming 65535×65535 is refused rather than attempted. It is checked against
-/// the dimensions in the file's own header, before anything is allocated.
+/// A decoded RGBA bitmap is four bytes a pixel, so one generation of a 128MP file is
+/// 512MB — far above any camera, and low enough that a corrupt header claiming
+/// 65535×65535 is refused rather than attempted. It is checked against the dimensions
+/// in the file's own header, before anything is allocated. Note that `write` holds
+/// several generations at once — the decoder's RGB, an RGBA copy, the turned copy and
+/// the flattened RGB — so a file at this ceiling peaks nearer a gig and a half rather
+/// than half a gig. The ceiling is there to refuse a corrupt header, not to promise a
+/// memory figure; lowering it, or dropping a buffer in `write`, is how to change that.
 const MAX_PIXELS: u64 = 128 * 1024 * 1024;
 
 /// How long the worker rests before looking again, once the library has nothing
@@ -166,7 +170,7 @@ pub struct Demand {
   /// Most recently seen first; the oldest is dropped past [`FOCUS`].
   focus: Mutex<VecDeque<u32>>,
   /// Every spelling a photograph can be asked for under, and the number it
-  /// belongs to. Built once from the listing.
+  /// belongs to. Rebuilt from the current listing when the gallery changes.
   by_name: Mutex<HashMap<String, u32>>,
 }
 
@@ -179,16 +183,33 @@ impl Demand {
   /// copy carries. Without the second, a wall looking at a PNG would be asking
   /// for something the frame has no number for — and noting a refused copy is
   /// precisely how you learn where that wall is.
+  ///
+  /// The map is also the serving gate behind `/thumbs/`: the listing it is built
+  /// from is a scan of `final/` alone, so a name in it is a photo this server has
+  /// actually handed to a display. [`Demand::knows`] is that gate, and the gallery
+  /// reloads the map after a hide so a small copy for a photograph that is no
+  /// longer in `final/` is never sent to a client.
   pub fn new(listing: &[(u32, String)]) -> Arc<Demand> {
+    Arc::new(Demand {
+      focus: Mutex::new(VecDeque::new()),
+      by_name: Mutex::new(Self::index(listing)),
+    })
+  }
+
+  fn index(listing: &[(u32, String)]) -> HashMap<String, u32> {
     let mut by_name = HashMap::with_capacity(listing.len() * 2);
     for (id, name) in listing {
       by_name.insert(name.clone(), *id);
       by_name.insert(crate::library::thumb_name(name), *id);
     }
-    Arc::new(Demand {
-      focus: Mutex::new(VecDeque::new()),
-      by_name: Mutex::new(by_name),
-    })
+    by_name
+  }
+
+  /// Replace the name index after the gallery changes.
+  pub fn reload(&self, listing: &[(u32, String)]) {
+    let mut by_name =
+      self.by_name.lock().unwrap_or_else(|e| e.into_inner());
+    *by_name = Self::index(listing);
   }
 
   /// Somebody's glass is at this photograph, or is showing a wall that contains
@@ -223,6 +244,24 @@ impl Demand {
     if let Some(id) = found {
       self.look(id);
     }
+  }
+
+  /// Whether a name is one the scan handed to a display.
+  ///
+  /// This is the serving gate behind `/thumbs/`, and it costs one hash lookup where
+  /// the route already pays a `canonicalize`. The current listing comes from `final/`
+  /// alone and is reloaded after a hide, so a tile whose photograph is not in it — an
+  /// exclusion, an orphan a move left behind, a file somebody else dropped into
+  /// `thumbs/` — is never sent to a client, however much of a small copy is sitting
+  /// on disk. What makes a photo hidden is whether it stands in `final/`, and that is
+  /// a fact about the listing rather than about whether a tile exists. Both spellings
+  /// are in the map, so the gate answers the same either way the request arrived.
+  pub fn knows(&self, name: &str) -> bool {
+    self
+      .by_name
+      .lock()
+      .unwrap_or_else(|e| e.into_inner())
+      .contains_key(name)
   }
 
   /// The points to be near, most recent first.
@@ -527,6 +566,36 @@ fn flatten(pixels: &RgbaImage) -> RgbImage {
   out
 }
 
+/// Remove the temporary names a killed run left anywhere under `dir`.
+///
+/// A copy is written `.tmp`-then-renamed, and a process killed between the two leaves
+/// the temporary file behind for ever: nothing looks for it, nothing sweeps it, and a
+/// folder full of them is indistinguishable from a library that never finished. So the
+/// frame sweeps its temporary namespace at startup. A `.part` beside this folder
+/// belongs to another program writing the same cache, and is not ours to clear.
+/// Symlinked directories are not followed, keeping the sweep inside the cache tree.
+pub fn sweep_temp(dir: &Path) {
+  let mut pending = vec![dir.to_path_buf()];
+  while let Some(dir) = pending.pop() {
+    let Ok(entries) = fs::read_dir(&dir) else {
+      continue;
+    };
+    for entry in entries.flatten() {
+      let path = entry.path();
+      let Ok(kind) = entry.file_type() else {
+        continue;
+      };
+      if kind.is_dir() {
+        pending.push(path);
+      } else if kind.is_file()
+        && path.extension().is_some_and(|e| e == "tmp")
+      {
+        let _ = fs::remove_file(path);
+      }
+    }
+  }
+}
+
 /// The jobs a library implies: every keeper, and the small copy it should have.
 ///
 /// A copy is the keeper's path relative to the library, under the thumbnail
@@ -663,6 +732,39 @@ mod tests {
     fs::remove_dir_all(&dir).ok();
   }
 
+  /// A killed run's temporary name is cleared at startup, including in subfolders.
+  /// Tiles and another writer's `.part` files are left alone.
+  #[test]
+  fn a_killed_runs_temporary_name_is_swept() {
+    let dir = scratch("sweep");
+    fs::write(dir.join("a.jpg.tmp"), b"half a tile").unwrap();
+    fs::write(dir.join("b.jpg"), b"already a tile").unwrap();
+    fs::write(dir.join("c.jpg.part"), b"another program's").unwrap();
+    fs::create_dir_all(dir.join("trip")).unwrap();
+    fs::write(dir.join("trip/nested.jpg.tmp"), b"half a nested tile")
+      .unwrap();
+
+    sweep_temp(&dir);
+
+    assert!(
+      !dir.join("a.jpg.tmp").exists(),
+      "a killed write is cleared"
+    );
+    assert!(
+      dir.join("b.jpg").exists(),
+      "a tile somebody else made is left alone"
+    );
+    assert!(
+      dir.join("c.jpg.part").exists(),
+      "a `.part` belongs to another writer"
+    );
+    assert!(
+      !dir.join("trip/nested.jpg.tmp").exists(),
+      "a nested killed write is cleared too"
+    );
+    fs::remove_dir_all(&dir).ok();
+  }
+
   #[test]
   fn a_keeper_that_is_not_a_picture_is_refused_not_panicked() {
     let dir = scratch("junk");
@@ -790,6 +892,43 @@ mod tests {
     assert_eq!(demand.points(), vec![1, 0]);
   }
 
+  /// The gate is the listing, not the folder of tiles: both spellings of a photo in
+  /// `final/` are known, and a name the scan never handed out is refused however much
+  /// of a small copy exists on disk.
+  #[test]
+  fn a_name_is_known_only_while_its_photo_is_in_the_listing() {
+    let listing = vec![
+      (0, "trip/beach.png".to_string()),
+      (1, "party/beach.jpg".to_string()),
+    ];
+    let demand = Demand::new(&listing);
+    assert!(demand.knows("trip/beach.png"), "the keeper's own name");
+    assert!(
+      demand.knows("trip/beach.jpg"),
+      "the `.jpg` spelling the tile lives under"
+    );
+    assert!(demand.knows("party/beach.jpg"));
+    assert!(
+      !demand.knows("elsewhere.jpg"),
+      "a tile in `thumbs/` is not a reason to serve it"
+    );
+    assert!(
+      !demand.knows("trip/other.jpg"),
+      "a folder is no part of the answer"
+    );
+
+    demand.reload(&[(1, "party/beach.jpg".to_string())]);
+    assert!(
+      !demand.knows("trip/beach.png"),
+      "a photo removed from the gallery is no longer known"
+    );
+    assert!(
+      !demand.knows("trip/beach.jpg"),
+      "its tile spelling is removed with it"
+    );
+    assert!(demand.knows("party/beach.jpg"));
+  }
+
   /// The focus list is short and the freshest thing in it wins, so a slideshow
   /// that walked here through nine hundred photographs does not spend the
   /// evening making copies of where it has been.
@@ -862,6 +1001,42 @@ mod tests {
     image
   }
 
+  /// The same four colours, as blocks big enough that JPEG's chroma subsampling and
+  /// ringing cannot move a corner onto the wrong colour. A 4×2 fixture survives a
+  /// round trip as a coin toss; a block a quarter of the short edge survives it as a
+  /// fact.
+  fn corner_blocks(w: u32, h: u32) -> RgbaImage {
+    let mut image = RgbaImage::new(w, h);
+    let side = (w.min(h) / 4).max(1);
+    for (x, y, colour) in [
+      (0, 0, RED),
+      (w - side, 0, GREEN),
+      (0, h - side, BLUE),
+      (w - side, h - side, YELLOW),
+    ] {
+      for dy in 0..side {
+        for dx in 0..side {
+          image.put_pixel(x + dx, y + dy, Rgba(colour));
+        }
+      }
+    }
+    image
+  }
+
+  /// The four corner colours, read half-way into the blocks: [top-left, top-right,
+  /// bottom-left, bottom-right].
+  fn corner_colours(image: &RgbaImage) -> [[u8; 4]; 4] {
+    let (w, h) = image.dimensions();
+    let side = (w.min(h) / 4).max(1);
+    let at = side / 2;
+    [
+      image.get_pixel(at, at).0,
+      image.get_pixel(w - 1 - at, at).0,
+      image.get_pixel(at, h - 1 - at).0,
+      image.get_pixel(w - 1 - at, h - 1 - at).0,
+    ]
+  }
+
   /// Where the four corners above land, one row per orientation.
   ///
   /// Written out from the published table rather than derived from `turn`, which
@@ -921,6 +1096,138 @@ mod tests {
     // which is clockwise and not the other way round.
     assert_eq!(turned.get_pixel(0, 0).0, BLUE);
     assert_eq!(turned.get_pixel(1, 3).0, GREEN);
+  }
+
+  /// `image` as JPEG, at a quality high enough that the fixture survives its own
+  /// round trip — the tile's own quality is not what this test is about.
+  fn jpeg(image: &RgbaImage) -> Vec<u8> {
+    let rgb = DynamicImage::ImageRgba8(image.clone()).to_rgb8();
+    let (w, h) = rgb.dimensions();
+    let mut buf = Vec::new();
+    JpegEncoder::new_with_quality(&mut buf, 95)
+      .write_image(rgb.as_raw(), w, h, ExtendedColorType::Rgb8)
+      .unwrap();
+    buf
+  }
+
+  /// `jpeg` with a one-field EXIF APP1 spliced in behind SOI, saying `orientation`.
+  ///
+  /// Hand-written — twenty-odd bytes of little-endian TIFF with `0x0112` in it — so
+  /// the fixture owns the whole of the thing a thumbnail must not contain: the
+  /// marker, the segment, and the tag. Splicing it the way a keeper is stamped would
+  /// be exactly the shortcut a well-meant change would take.
+  fn tag_orientation(jpeg: &[u8], orientation: u16) -> Vec<u8> {
+    let mut tiff: Vec<u8> = Vec::new();
+    tiff.extend_from_slice(b"II"); // little-endian
+    tiff.extend_from_slice(&[0x2A, 0x00]); // TIFF magic
+    tiff.extend_from_slice(&8u32.to_le_bytes()); // IFD0 starts here
+    tiff.extend_from_slice(&1u16.to_le_bytes()); // one entry
+    tiff.extend_from_slice(&[0x12, 0x01]); // 0x0112: Orientation
+    tiff.extend_from_slice(&3u16.to_le_bytes()); // SHORT
+    tiff.extend_from_slice(&1u32.to_le_bytes()); // one value
+    tiff.extend_from_slice(&(orientation as u32).to_le_bytes());
+    tiff.extend_from_slice(&0u32.to_le_bytes()); // no IFD1
+
+    let payload: Vec<u8> = [b"Exif\0\0".as_slice(), &tiff].concat();
+    let segment_len = (payload.len() + 2) as u16;
+    let mut out =
+      Vec::with_capacity(jpeg.len() + segment_len as usize);
+    out.extend_from_slice(&jpeg[..2]); // SOI
+    out.extend_from_slice(&[0xFF, 0xE1]); // APP1
+    out.extend_from_slice(&segment_len.to_be_bytes());
+    out.extend_from_slice(&payload);
+    out.extend_from_slice(&jpeg[2..]);
+    out
+  }
+
+  /// Whether a file holds the EXIF marker `Exif\0\0` anywhere in it. A byte scan and
+  /// not a parse, because the claim is that there is nothing there for a viewer to
+  /// read — a parser quietly defaulting an unreadable file to 1 would pass the test
+  /// for the wrong reason.
+  fn carries_exif(bytes: &[u8]) -> bool {
+    const MARKER: &[u8] = b"Exif\0\0";
+    bytes.windows(MARKER.len()).any(|w| w == MARKER)
+  }
+
+  /// The rule that breaks quietly, end to end. A keeper stored the way a phone stores
+  /// one — sideways, with a tag saying which way to turn it — and a tile written from
+  /// it by `write`, which is the whole path: the tag read off the head of the file,
+  /// the turn, the shrink, the encode, the rename. Both halves are asserted on the
+  /// file that landed, not on an intermediate image: the corners say the turn went
+  /// into the pixels, and a byte scan says no tag is left for a viewer to disagree
+  /// with.
+  #[test]
+  fn a_tagged_keeper_gives_an_upright_tile_with_no_exif() {
+    // The picture as taken — a portrait, one colour per corner — then as a phone
+    // stores it: turned back through a quarter turn, with the tag that says turn me
+    // clockwise and I stand up.
+    let upright = corner_blocks(20, 40);
+    let stored = image::imageops::rotate270(&upright);
+    let dir = scratch("orientation");
+    let keepers = dir.join("final");
+    let thumbs = dir.join("thumbs");
+    fs::create_dir_all(&keepers).unwrap();
+    let keeper_path = keepers.join("IMG_4000.jpg");
+    fs::write(&keeper_path, tag_orientation(&jpeg(&stored), 6))
+      .unwrap();
+
+    // Three claims about the fixture before anything is made from it, because a
+    // fixture that quietly lost its tag would let everything below pass by proving
+    // nothing.
+    assert_eq!(
+      head_orientation(&keeper_path).unwrap(),
+      6,
+      "the tag has to be readable from the head of the file"
+    );
+    let raw = decode(&keeper_path).unwrap().to_rgba8();
+    assert!(
+      raw.width() > raw.height(),
+      "the stored pixels are already upright, so the tile proves nothing"
+    );
+    assert!(carries_exif(&fs::read(&keeper_path).unwrap()));
+
+    let thumb = thumbs.join("IMG_4000.jpg");
+    write(&job(0, keeper_path, thumb.clone())).unwrap();
+
+    let tile = decode(&thumb).unwrap().to_rgba8();
+    assert_eq!(
+      tile.dimensions(),
+      upright.dimensions(),
+      "the tile is the picture's shape, not the file's"
+    );
+    // Nearest, rather than equal: the picture went through a JPEG on the way in and
+    // another on the way out, and a flat block comes back a few units off in each
+    // channel. What has to hold is which corner is which.
+    for (at, (got, want)) in corner_colours(&tile)
+      .into_iter()
+      .zip([RED, GREEN, BLUE, YELLOW])
+      .enumerate()
+    {
+      let away = |c: [u8; 4]| -> i32 {
+        (0..4)
+          .map(|i| {
+            let d = got[i] as i32 - c[i] as i32;
+            d * d
+          })
+          .sum()
+      };
+      let nearest = [RED, GREEN, BLUE, YELLOW]
+        .into_iter()
+        .min_by_key(|c| away(*c))
+        .unwrap();
+      assert_eq!(
+        nearest, want,
+        "corner {at} is {got:?}, wanted {want:?} — the tile's corners are the photo's \
+         corners, so the turn went into the samples"
+      );
+    }
+    assert!(
+      !carries_exif(&fs::read(&thumb).unwrap()),
+      "a tile carrying an EXIF marker is a tile whose uprightness is an opinion the \
+       viewer is asked to hold"
+    );
+
+    fs::remove_dir_all(&dir).ok();
   }
 
   /// A transparency has to land on the same ground as everything else, or a PNG

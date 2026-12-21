@@ -22,9 +22,9 @@ Then open `http://<host>:8124/` on the display and put the browser fullscreen �
 
 The frame speaks one layout. A library is a folder holding three others, and `PHOTO_LIBRARY` names the parent:
 
-- `final/` — the keepers, and the only folder walked. Subfolders are walked recursively, and names on the plate are relative to it.
+- `final/` — the keepers, and the only folder walked. Subfolders are walked recursively, and names on the plate are relative to it. A keeper in a subfolder gets its small copy from this frame alone — `photo-collect`'s `final/` is flat and its fill pass does not recurse — and the two name rules agree wherever collect can produce one.
 - `exclude/` — where the hide button moves a photo, which is also what `photo-collect` reconciles as an exclusion. Created at startup if it is not there.
-- `thumbs/` — small copies for the wall's tiles, served at `/thumbs/<path>`, and made by the frame itself if nothing else makes them. Created at startup if it is not there.
+- `thumbs/` — small copies for the wall's tiles, served at `/thumbs/<path>`, and made by the frame itself if nothing else makes them. Created at startup if it is not there. The route answers only for a photo in `final/`: a tile whose photograph is an exclusion, or an orphan a hide left behind, is a 404 even when the bytes are sitting there, because what makes a photo hidden is its folder rather than whether a small copy exists. `photo-collect` writes tiles for both folders, which is why this gate is the only thing standing between the cache and the glass.
 
 Both siblings are *outside* the walk rather than refused by it, which is the whole reason there is one setting instead of three. A small copy ends in `.jpg`, so a walk standing inside a cache cannot tell it from a keeper; and a hide that lands in a folder `photo-collect` never reads is a lost decision with nothing on the glass to show for it. Position answers both without a rule to maintain.
 
