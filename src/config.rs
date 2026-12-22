@@ -40,7 +40,7 @@ pub struct Config {
   /// `PHOTO_ADDR`.
   pub addr: String,
   /// The library: the folder holding `final/`, `exclude/` and `thumbs/`.
-  /// The one path the frame is told about.
+  /// `PHOTO_COLLECT_DB`, when set, is a separate read-only caption index.
   pub library: PathBuf,
   /// How long a photo stays up before the slideshow moves on. Sent to
   /// every display on connect as its starting point.
@@ -51,6 +51,9 @@ pub struct Config {
   /// means a fresh seed each run, so a restart starts somewhere new;
   /// setting it pins the order.
   pub seed: Option<u64>,
+  /// Optional photo-collect SQLite database, opened read-only for captions.
+  /// Unset keeps the frame's filename and EXIF search independent of it.
+  pub collect_db: Option<PathBuf>,
 }
 
 /// Settings a deployed unit may still carry that this build does not read.
@@ -136,6 +139,9 @@ impl Config {
       ),
       pause: Duration::from_secs(number("PHOTO_PAUSE", 120)),
       seed: get("PHOTO_SEED").and_then(|value| value.parse().ok()),
+      collect_db: get("PHOTO_COLLECT_DB")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from),
     })
   }
 
@@ -221,6 +227,7 @@ mod tests {
     assert_eq!(cfg.pause, Duration::from_secs(120));
     // Unset, so each run picks its own order.
     assert_eq!(cfg.seed, None);
+    assert_eq!(cfg.collect_db, None);
   }
 
   /// The layout this frame is built for: a `photo-collect` library, named by
@@ -232,6 +239,7 @@ mod tests {
       ("PHOTO_INTERVAL", "3"),
       ("PHOTO_PAUSE", "30"),
       ("PHOTO_SEED", "42"),
+      ("PHOTO_COLLECT_DB", "/mnt/photos/db.sqlite3"),
     ]);
     assert_eq!(cfg.root(), PathBuf::from("/mnt/photos/final"));
     assert_eq!(cfg.exclude(), PathBuf::from("/mnt/photos/exclude"));
@@ -239,6 +247,10 @@ mod tests {
     assert_eq!(cfg.interval, Duration::from_secs(3));
     assert_eq!(cfg.pause, Duration::from_secs(30));
     assert_eq!(cfg.seed, Some(42));
+    assert_eq!(
+      cfg.collect_db,
+      Some(PathBuf::from("/mnt/photos/db.sqlite3"))
+    );
   }
 
   /// The invariant every other claim here rests on: the three folders share

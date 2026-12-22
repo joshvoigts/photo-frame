@@ -45,6 +45,7 @@ ExecStart=%h/photo-frame/target/release/photo-frame 0.0.0.0:8124
 #Environment=PHOTO_INTERVAL=10
 #Environment=PHOTO_PAUSE=120
 #Environment=PHOTO_SEED=0
+#Environment=PHOTO_COLLECT_DB=/path/to/photo-collect/db.sqlite3
 Restart=on-failure
 RestartSec=5
 

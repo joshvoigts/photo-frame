@@ -29,6 +29,8 @@ pub struct Gallery {
   library: Library,
   /// Where hide moves a photo: the frame's word for `exclude/`.
   exclude: PathBuf,
+  /// Optional photo-collect database used only as a read-only caption source.
+  collect_db: Option<PathBuf>,
   /// The house defaults a display starts from, and the listing it starts
   /// ordering from. Kept whole rather than rebuilt per connection, so the
   /// welcome a display is handed can never disagree with the photos on
@@ -48,6 +50,7 @@ impl Gallery {
     interval: Duration,
     pause: Duration,
     thumbs: bool,
+    collect_db: Option<PathBuf>,
   ) -> Gallery {
     Gallery {
       welcome: Welcome {
@@ -63,6 +66,7 @@ impl Gallery {
       },
       library,
       exclude,
+      collect_db,
       clients: Vec::new(),
     }
   }
@@ -76,6 +80,12 @@ impl Gallery {
   /// welcome.
   pub fn search_photos(&self) -> Vec<SearchPhoto> {
     self.library.search_photos()
+  }
+
+  /// The optional caption database, cloned so no gallery lock is held during
+  /// the blocking database read.
+  pub fn collect_db(&self) -> Option<PathBuf> {
+    self.collect_db.clone()
   }
 
   /// Path of the photo with this id, or None when no photo answers to it —
@@ -246,6 +256,7 @@ mod tests {
       Duration::from_secs(10),
       Duration::from_secs(120),
       false,
+      None,
     );
     (gallery, dir)
   }

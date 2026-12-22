@@ -24,15 +24,23 @@ const MAX_DEPTH: usize = 8;
 /// that found it is running.
 pub struct Photo {
   pub id: u32,
+  /// The scanned spelling used for serving and hiding. In particular, keep
+  /// a symlink's spelling here so its relative name and rename stay intact.
   pub path: PathBuf,
+  /// Canonical spelling used as an alternate key for photo-collect's
+  /// `out_path` caption rows. Derived once at scan, not resolved per search.
+  pub canonical_path: PathBuf,
 }
 
 /// One photo in a search snapshot. The paths are cloned only when a search
 /// is requested; the blocking search task then owns this snapshot and never
-/// holds the gallery lock while reading a file.
+/// holds the gallery lock while reading a file. `path` is used for EXIF reads
+/// and as photo-collect's directory-entry spelling; `canonical_path` is an
+/// alternate caption key for symlinked photos.
 pub struct SearchPhoto {
   pub id: u32,
   pub path: PathBuf,
+  pub canonical_path: PathBuf,
   pub name: String,
 }
 
@@ -75,14 +83,16 @@ impl Library {
     }
     let mut photos = Vec::new();
     walk(root, 0, &mut photos);
-    let mut keyed: Vec<(u64, PathBuf)> = photos
+    let mut keyed: Vec<(u64, PathBuf, PathBuf)> = photos
       .into_iter()
       .map(|path| {
         // Hash the path relative to the root, so the order depends on
         // what the tree holds rather than on where it is mounted.
         let relative = path.strip_prefix(root).unwrap_or(&path);
         let hash = key(relative, seed);
-        (hash, path)
+        let canonical_path =
+          fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        (hash, path, canonical_path)
       })
       .collect();
     // Hash first, path only to settle a hash collision.
@@ -96,9 +106,10 @@ impl Library {
       photos: keyed
         .into_iter()
         .enumerate()
-        .map(|(id, (_, path))| Photo {
+        .map(|(id, (_, path, canonical_path))| Photo {
           id: id as u32,
           path,
+          canonical_path,
         })
         .collect(),
     })
@@ -148,6 +159,7 @@ impl Library {
       .map(|index| SearchPhoto {
         id: self.photos[index].id,
         path: self.photos[index].path.clone(),
+        canonical_path: self.photos[index].canonical_path.clone(),
         name: self.name(index),
       })
       .collect()
@@ -323,6 +335,34 @@ mod tests {
     touch(&dir, ".thumbnails/hidden.jpg");
     let library = scan(&dir, 0).unwrap();
     assert_eq!(library.len(), 3, "only the three photos count");
+    fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn search_paths_are_canonical_without_changing_serving_paths() {
+    let dir = scratch("canonical-search");
+    let root = dir.join("final");
+    let target = dir.join("target");
+    touch(&target, "photo.jpg");
+    fs::create_dir_all(&root).unwrap();
+    let linked = root.join("linked.jpg");
+    std::os::unix::fs::symlink(target.join("photo.jpg"), &linked)
+      .unwrap();
+
+    // Both the scan root and the expected target use their canonical spelling.
+    let root = fs::canonicalize(root).unwrap();
+    let photo = fs::canonicalize(target.join("photo.jpg")).unwrap();
+    let library = Library::scan(&root, 0).unwrap();
+    let index = (0..library.len())
+      .find(|&index| library.name(index) == "linked.jpg")
+      .unwrap();
+    let scanned = root.join("linked.jpg");
+    assert_eq!(library.path(index), scanned.as_path());
+    let search = library.search_photos();
+    assert_eq!(search[index].path, scanned);
+    assert_eq!(search[index].canonical_path, photo);
+
     fs::remove_dir_all(&dir).unwrap();
   }
 

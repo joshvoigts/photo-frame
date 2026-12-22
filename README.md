@@ -13,10 +13,11 @@ Then open `http://<host>:8124/` on the display and put the browser fullscreen �
 | variable | default | meaning |
 | --- | --- | --- |
 | `PHOTO_ADDR` | `127.0.0.1:8124` | `host:port` to listen on; see below |
-| `PHOTO_LIBRARY` | `library` | the folder holding the photo folders described below — the only path the frame is told about, and the same folder `photo-collect` calls `[paths].library` |
+| `PHOTO_LIBRARY` | `library` | the folder holding the photo folders described below — the same folder `photo-collect` calls `[paths].library` |
 | `PHOTO_INTERVAL` | `10` | seconds each photo stays up |
 | `PHOTO_PAUSE` | `120` | seconds the slideshow holds after a manual swipe |
 | `PHOTO_SEED` | drawn each run | salt for the display order; set it to pin the order |
+| `PHOTO_COLLECT_DB` | unset | optional photo-collect SQLite database, opened read-only for caption search |
 
 `PHOTO_INTERVAL` and `PHOTO_PAUSE` are the house defaults a display starts from; they ride on the welcome message and the page keeps its own copy from there.
 
@@ -36,7 +37,7 @@ Bind `0.0.0.0:8124` to serve other devices on the network — on loopback only t
 
 ## Tile-view search and sorting
 
-Pinch open the tile view to reveal the HTML search field and sort select along the bottom. Search treats shell-like, case-insensitive literal AND terms (quotes keep phrases together), like `photo-collect grep`; it searches filenames and the EXIF `ImageDescription` or photo-collect caption packet. A packet `landmark` is included when one is present, but current photo-collect writes `landmark` only to its SQLite column, which this server does not read. It is a keyword search, not a search by meaning. The server reads a bounded header of each photograph for an explicit, debounced search, off the event loop, and returns matching ids; filenames remain the fallback for formats without readable EXIF.
+Pinch your fingers together to open the tile view (spread them apart to close it), revealing the HTML search field and sort select along the bottom. Search treats shell-like, case-insensitive literal AND terms (quotes keep phrases together), like `photo-collect grep`; it searches filenames and captions. When `PHOTO_COLLECT_DB` is set, the server reads `alt` and `landmark` from that photo-collect SQLite database read-only and matches them to the frame's scanned or canonical photo paths, without reading photo headers for caption search. Photos without a database row, or with ambiguous rows claiming the same path or conflicting scanned/canonical captions, are filename-only in this mode rather than triggering another EXIF scan. Without that setting, it reads a bounded header of each photograph for an explicit, debounced search, off the event loop, including EXIF `ImageDescription` and photo-collect caption packets. If a configured database cannot be read, the server logs the error and searches filenames only. Because photo-collect uses WAL, read-only database locations need readable WAL sidecars or a writable containing directory; otherwise the filename-only fallback applies. It is a keyword search, not a search by meaning, and returns matching ids.
 
 The select offers Shuffle, Oldest first and Newest first, and is the only place the active order is shown. The canvas no longer draws a sort label or treats the bottom strip as a sort button. The canvas, tile backgrounds and CSS page background all use `#000000`.
 

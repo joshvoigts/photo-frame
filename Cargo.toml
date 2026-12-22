@@ -22,6 +22,9 @@ image = { version = "0.25", default-features = false, features = [
 # ImageDescription and provenance packet written by the ingest. It is only
 # invoked for an explicit tile-view search, never while serving a photograph.
 kamadak-exif = "0.6"
+# Optional at runtime: PHOTO_COLLECT_DB enables read-only caption lookup.
+# Bundled SQLite keeps the frame independent of a system SQLite installation.
+rusqlite = { version = "0.43", features = ["bundled"] }
 futures-channel = "0.3"
 futures-util = "0.3"
 serde = { version = "1", features = ["derive"] }

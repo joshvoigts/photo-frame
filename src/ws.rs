@@ -278,8 +278,8 @@ fn generation_is_latest(
 }
 
 /// Coalesce searches for one socket into one worker. A watch slot holds only
-/// the newest request, while the shared semaphore bounds actual library scans
-/// across all sockets. Generations are checked before and after the blocking
+/// the newest request, while the shared semaphore bounds searches across all
+/// sockets. Generations are checked before and after the blocking
 /// read so a superseded request never sends an answer.
 fn spawn_search_worker(
   gallery: Arc<Mutex<Gallery>>,
@@ -304,7 +304,10 @@ fn spawn_search_worker(
       if !generation_is_latest(&rx, generation) || tx.is_closed() {
         continue;
       }
-      let photos = gallery.lock().await.search_photos();
+      let (photos, collect_db) = {
+        let gallery = gallery.lock().await;
+        (gallery.search_photos(), gallery.collect_db())
+      };
       if !generation_is_latest(&rx, generation) || tx.is_closed() {
         continue;
       }
@@ -312,7 +315,34 @@ fn spawn_search_worker(
         // Keep the permit in the blocking task, so it is held for the whole
         // scan and released even if the task unwinds.
         let _permit = permit;
-        let ids = crate::search::find(&photos, &request.q);
+        let ids = match collect_db {
+          Some(path) => {
+            // photo-collect can record either the directory-entry spelling or
+            // its canonical target, depending on how the row was written.
+            let mut paths = Vec::with_capacity(photos.len() * 2);
+            for photo in &photos {
+              paths.push(photo.path.as_path());
+              if photo.canonical_path != photo.path {
+                paths.push(photo.canonical_path.as_path());
+              }
+            }
+            match crate::db::captions(&path, &paths) {
+              Ok(captions) => crate::search::find_with_captions(
+                &photos, &request.q, &captions,
+              ),
+              Err(err) => {
+                // Do not turn a database problem into another full EXIF scan.
+                // Filename results still give the display a useful answer.
+                eprintln!(
+                  "could not read caption database {}: {err}",
+                  path.display()
+                );
+                crate::search::find_names(&photos, &request.q)
+              }
+            }
+          }
+          None => crate::search::find(&photos, &request.q),
+        };
         (request.q, ids)
       })
       .await;
@@ -1376,6 +1406,150 @@ mod tests {
   }
 
   #[tokio::test(flavor = "current_thread")]
+  async fn search_worker_uses_configured_database() {
+    use crate::library::Library;
+    use futures_util::StreamExt;
+    use rusqlite::{params, Connection};
+    use std::time::Duration;
+
+    let dir = std::fs::canonicalize(scratch("search-db")).unwrap();
+    touch(&dir, "first.jpg");
+    let photo = dir.join("first.jpg");
+    let database = dir.join("captions.sqlite3");
+    {
+      let connection = Connection::open(&database).unwrap();
+      connection
+        .execute(
+          "CREATE TABLE photos (out_path TEXT, alt TEXT, landmark TEXT)",
+          [],
+        )
+        .unwrap();
+      connection
+        .execute(
+          "INSERT INTO photos (out_path, alt, landmark) VALUES (?1, ?2, ?3)",
+          params![photo.to_string_lossy(), "A caption", "Harbour"],
+        )
+        .unwrap();
+    }
+
+    let library = Library::scan(&dir, 1).unwrap();
+    let first_id = library
+      .listing()
+      .into_iter()
+      .find(|(_, name)| name == "first.jpg")
+      .unwrap()
+      .0;
+    let gallery = Arc::new(Mutex::new(Gallery::new(
+      library,
+      dir.join("exclude"),
+      1,
+      Duration::from_secs(1),
+      Duration::from_secs(1),
+      false,
+      Some(database),
+    )));
+    let (tx, mut rx) = unbounded::<Message>();
+    let (search_tx, search_rx) =
+      watch::channel::<Option<SearchRequest>>(None);
+    let permits = Arc::new(Semaphore::new(1));
+    spawn_search_worker(gallery, tx, permits, search_rx);
+    search_tx
+      .send(Some(SearchRequest {
+        q: "caption".into(),
+        generation: 1,
+      }))
+      .unwrap();
+
+    let message = rx.next().await.unwrap();
+    let text = message.to_text().unwrap();
+    assert!(text.contains("\"generation\":1"), "{text}");
+    assert!(
+      text.contains(&format!("\"ids\":[{first_id}]")),
+      "{text}"
+    );
+
+    drop(search_tx);
+    std::fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[cfg(unix)]
+  #[tokio::test(flavor = "current_thread")]
+  async fn search_worker_uses_scanned_path_for_a_symlink() {
+    use crate::library::Library;
+    use futures_util::StreamExt;
+    use rusqlite::{params, Connection};
+    use std::os::unix::fs::symlink;
+    use std::time::Duration;
+
+    let dir =
+      std::fs::canonicalize(scratch("search-db-link")).unwrap();
+    let root = dir.join("final");
+    let target = dir.join("target");
+    touch(&target, "photo.jpg");
+    std::fs::create_dir_all(&root).unwrap();
+    let linked = root.join("linked.jpg");
+    symlink(target.join("photo.jpg"), &linked).unwrap();
+    let database = dir.join("captions.sqlite3");
+    {
+      let connection = Connection::open(&database).unwrap();
+      connection
+        .execute(
+          "CREATE TABLE photos (out_path TEXT, alt TEXT, landmark TEXT)",
+          [],
+        )
+        .unwrap();
+      connection
+        .execute(
+          "INSERT INTO photos (out_path, alt, landmark) VALUES (?1, ?2, ?3)",
+          params![
+            linked.to_string_lossy(),
+            "caption from link",
+            None::<String>
+          ],
+        )
+        .unwrap();
+    }
+
+    let library = Library::scan(&root, 1).unwrap();
+    let first_id = library
+      .listing()
+      .into_iter()
+      .find(|(_, name)| name == "linked.jpg")
+      .unwrap()
+      .0;
+    let gallery = Arc::new(Mutex::new(Gallery::new(
+      library,
+      dir.join("exclude"),
+      1,
+      Duration::from_secs(1),
+      Duration::from_secs(1),
+      false,
+      Some(database),
+    )));
+    let (tx, mut rx) = unbounded::<Message>();
+    let (search_tx, search_rx) =
+      watch::channel::<Option<SearchRequest>>(None);
+    let permits = Arc::new(Semaphore::new(1));
+    spawn_search_worker(gallery, tx, permits, search_rx);
+    search_tx
+      .send(Some(SearchRequest {
+        q: "from link".into(),
+        generation: 1,
+      }))
+      .unwrap();
+
+    let message = rx.next().await.unwrap();
+    let text = message.to_text().unwrap();
+    assert!(
+      text.contains(&format!("\"ids\":[{first_id}]")),
+      "{text}"
+    );
+
+    drop(search_tx);
+    std::fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[tokio::test(flavor = "current_thread")]
   async fn search_worker_coalesces_and_drops_superseded_requests() {
     use crate::library::Library;
     use futures_util::StreamExt;
@@ -1392,6 +1566,7 @@ mod tests {
       Duration::from_secs(1),
       Duration::from_secs(1),
       false,
+      None,
     )));
     let (tx, mut rx) = unbounded::<Message>();
     let (search_tx, search_rx) =

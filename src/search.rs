@@ -1,16 +1,18 @@
-//! Keyword search over the library's names and EXIF captions.
+//! Keyword search over the library's names and captions.
 //!
-//! A search is explicit user input, so it can do work that the slideshow path
-//! deliberately avoids: reading a bounded head of each photograph and asking
-//! the same EXIF reader photo-collect uses for its captions. The resulting
-//! ids are sent back to the display; no photograph bytes are decoded or sent.
+//! A search is explicit user input. Without an index, it reads a bounded head
+//! of each photograph and asks the same EXIF reader photo-collect uses for its
+//! captions. An optional photo-collect database can supply captions instead.
+//! The resulting ids are sent back to the display; no photograph bytes are
+//! decoded or sent.
 
 use crate::library::SearchPhoto;
 use exif::{In, Reader, Tag, Value};
 use std::{
+  collections::HashMap,
   fs::File,
   io::{Cursor, Read},
-  path::Path,
+  path::{Path, PathBuf},
 };
 
 // EXIF normally sits in the first few kilobytes of a JPEG. This is a bound,
@@ -88,13 +90,50 @@ fn query_terms(query: &str) -> Vec<String> {
   terms
 }
 
-/// Return the ids whose name or caption contains every query term.
+/// Return the ids whose name or EXIF caption contains every query term.
 ///
 /// Terms are literal, case-insensitive substrings, like `photo-collect grep`:
 /// `%` and `_` have no special meaning, and two words are an AND rather than an
 /// OR. The filename is included as a useful fallback for photos without alt
 /// text. Results stay in library order; the display applies its own sort.
 pub fn find(photos: &[SearchPhoto], query: &str) -> Vec<u32> {
+  find_with(photos, query, |photo| metadata(&photo.path))
+}
+
+/// Search names and captions already read from photo-collect's database.
+///
+/// This is the indexed alternative to [`find`]. Both scanned and canonical path
+/// spellings are tried; conflicting captions are ignored. A missing row means no
+/// caption, not a reason to reopen the photograph and read its EXIF again.
+pub fn find_with_captions(
+  photos: &[SearchPhoto],
+  query: &str,
+  captions: &HashMap<PathBuf, String>,
+) -> Vec<u32> {
+  find_with(photos, query, |photo| {
+    let scanned = captions.get(&photo.path);
+    let canonical = captions.get(&photo.canonical_path);
+    match (scanned, canonical) {
+      // The two spellings can name different rows. If they disagree, do not
+      // guess which caption belongs to this directory entry.
+      (Some(a), Some(b)) if a != b => String::new(),
+      (Some(a), _) => a.clone(),
+      (_, Some(b)) => b.clone(),
+      _ => String::new(),
+    }
+  })
+}
+
+/// Search filenames only, used when a configured database cannot be read.
+pub fn find_names(photos: &[SearchPhoto], query: &str) -> Vec<u32> {
+  find_with(photos, query, |_| String::new())
+}
+
+fn find_with(
+  photos: &[SearchPhoto],
+  query: &str,
+  caption: impl Fn(&SearchPhoto) -> String,
+) -> Vec<u32> {
   let terms = query_terms(query);
   if terms.is_empty() {
     return photos.iter().map(|photo| photo.id).collect();
@@ -103,11 +142,11 @@ pub fn find(photos: &[SearchPhoto], query: &str) -> Vec<u32> {
   photos
     .iter()
     .filter(|photo| {
-      // Avoid opening a file when its name already answers the whole query.
+      // Avoid reading metadata when the name already answers the whole query.
       if matches_terms(&photo.name, "", &terms) {
         return true;
       }
-      matches_terms(&photo.name, &metadata(&photo.path), &terms)
+      matches_terms(&photo.name, &caption(photo), &terms)
     })
     .map(|photo| photo.id)
     .collect()
@@ -294,6 +333,77 @@ mod tests {
       "100% at dusk",
       &terms(&["%"])
     ));
+  }
+
+  #[test]
+  fn indexed_captions_match_without_reading_photo_files() {
+    let photos = vec![
+      SearchPhoto {
+        id: 4,
+        path: PathBuf::from("/missing/alias/a.jpg"),
+        canonical_path: PathBuf::from("/missing/canonical/a.jpg"),
+        name: "a.jpg".into(),
+      },
+      SearchPhoto {
+        id: 9,
+        path: PathBuf::from("/missing/alias/b.jpg"),
+        canonical_path: PathBuf::from("/missing/canonical/b.jpg"),
+        name: "b.jpg".into(),
+      },
+    ];
+    let mut captions = HashMap::new();
+    captions.insert(
+      photos[0].canonical_path.clone(),
+      "A sandcastle at dusk".into(),
+    );
+    captions
+      .insert(photos[1].canonical_path.clone(), "Harbour".into());
+
+    assert_eq!(
+      find_with_captions(&photos, "sand DUSK", &captions),
+      vec![4]
+    );
+    assert_eq!(
+      find_with_captions(&photos, "harbour", &captions),
+      vec![9]
+    );
+    assert_eq!(
+      find_with_captions(&photos, "a.jpg", &captions),
+      vec![4]
+    );
+    assert!(find_names(&photos, "sand").is_empty());
+    assert_eq!(find_names(&photos, "b.jpg"), vec![9]);
+  }
+
+  #[test]
+  fn indexed_captions_use_either_path_spelling_without_guessing_conflicts(
+  ) {
+    let photos = vec![SearchPhoto {
+      id: 4,
+      path: PathBuf::from("/missing/alias/a.jpg"),
+      canonical_path: PathBuf::from("/missing/canonical/a.jpg"),
+      name: "a.jpg".into(),
+    }];
+    let mut captions = HashMap::new();
+    captions.insert(photos[0].path.clone(), "from link".into());
+    assert_eq!(
+      find_with_captions(&photos, "link", &captions),
+      vec![4]
+    );
+
+    captions
+      .insert(photos[0].canonical_path.clone(), "from link".into());
+    assert_eq!(
+      find_with_captions(&photos, "link", &captions),
+      vec![4]
+    );
+
+    captions
+      .insert(photos[0].canonical_path.clone(), "from target".into());
+    assert!(find_with_captions(&photos, "link", &captions).is_empty());
+    assert!(
+      find_with_captions(&photos, "target", &captions).is_empty()
+    );
   }
 
   #[test]

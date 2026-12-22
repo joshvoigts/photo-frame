@@ -1,6 +1,7 @@
 #[macro_use]
 mod log;
 mod config;
+mod db;
 mod exif;
 mod exif_write;
 mod gallery;
@@ -16,6 +17,7 @@ use crate::gallery::{Gallery, HEARTBEAT};
 use crate::library::{random_seed, Library};
 use crate::thumb::{Demand, Maker};
 use crate::ws::handle_connection;
+use std::io::Error;
 use std::{fs, io, sync::Arc};
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, Semaphore};
@@ -40,6 +42,12 @@ async fn main() -> io::Result<()> {
   // the scan, so a mistyped PHOTO_LIBRARY is reported before the frame
   // starts creating folders it was never asked for.
   let root = cfg.root();
+  // photo-collect canonicalizes its output directory. Use the same root
+  // spelling for the scan; search also tries each file's scanned and canonical
+  // spellings so symlinked entries can join either kind of row.
+  let root = fs::canonicalize(&root).map_err(|err| {
+    Error::new(err.kind(), format!("{}: {err}", root.display()))
+  })?;
   // `scan` is the check that the library exists, and its error already names
   // the folder it could not read. The mistake worth translating — a unit still
   // written against the three separate settings, aimed one folder too low — is
@@ -101,6 +109,9 @@ async fn main() -> io::Result<()> {
   }
   let listener = TcpListener::bind(&cfg.addr).await?;
   println!("photo frame on http://{}", cfg.addr);
+  if let Some(path) = &cfg.collect_db {
+    println!("  caption database {} (read-only)", path.display());
+  }
 
   // The gallery is shared by every connection and mutated by hide and rotate,
   // so it sits behind a lock. Slow file work happens on blocking threads; the
@@ -112,6 +123,7 @@ async fn main() -> io::Result<()> {
     cfg.interval,
     cfg.pause,
     thumbs.is_some(),
+    cfg.collect_db.clone(),
   )));
   {
     let gallery = gallery.clone();
