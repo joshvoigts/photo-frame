@@ -17,9 +17,8 @@ pub const HEARTBEAT: Duration = Duration::from_secs(600);
 ///
 /// There is no clock here and no idea of which photo anyone is looking
 /// at. A display asks for the index it wants and gets bytes back; it
-/// keeps its own timer and its own place. The only shared state is the
-/// library — which one action, hide, changes — and the sockets to tell
-/// when it does.
+/// keeps its own timer and its own place. Library membership changes through
+/// hide, while rotate edits EXIF metadata and tells the sockets to refresh.
 ///
 /// That is the whole point of the split. Rendering used to be the reason
 /// for a central task: one decode at a time, shared by every display, so
@@ -85,6 +84,12 @@ impl Gallery {
   pub fn photo(&self, id: u32) -> Option<PathBuf> {
     let index = self.library.position_of(id)?;
     Some(self.library.path(index).to_path_buf())
+  }
+
+  /// The keeper's library-relative name, for locating its small copy.
+  pub fn name(&self, id: u32) -> Option<String> {
+    let index = self.library.position_of(id)?;
+    Some(self.library.name(index))
   }
 
   /// Hands a display its outbound channel and sends it the welcome.
@@ -156,6 +161,14 @@ impl Gallery {
   /// sixteen-byte frame per photograph, spread over the hours that takes.
   pub fn small_copy(&mut self, id: u32) {
     let msg = protocol::thumb(id);
+    self
+      .clients
+      .retain(|tx| tx.unbounded_send(msg.clone()).is_ok());
+  }
+
+  /// Tell every display that a persistent EXIF rotation completed.
+  pub fn rotated(&mut self, id: u32, orientation: u16) {
+    let msg = protocol::rotated(id, orientation);
     self
       .clients
       .retain(|tx| tx.unbounded_send(msg.clone()).is_ok());

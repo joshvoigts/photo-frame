@@ -3,11 +3,12 @@
 // ---------------------------------------------------------------
 // EXIF, read off the bytes a photo arrived as.
 //
-// The slideshow path sends a file's own bytes and looks at none of them. That
-// leaves the photo's EXIF block in the display's hands, so it is read here, out
-// of the same bytes that are handed to the decoder — no pixel is touched. The
-// separate tile-search path reads bounded headers for captions; it never needs
-// to send those bytes through the slideshow.
+// The slideshow path sends an orientation-neutral copy of the file and puts
+// the real orientation in the frame header. The remaining EXIF block is read
+// here, out of the same bytes handed to the decoder — no pixel is touched. The
+// header value is used for rendering and to keep the info plate's Orientation
+// line truthful. The separate tile-search path reads bounded headers for
+// captions; it never needs to send those bytes through the slideshow.
 //
 // Two jobs live in that block. The camera tags are most of the plate, and
 // `UserComment` carries a photo-collect packet: `key=value` lines with the
@@ -760,6 +761,12 @@
   // -------------------------------------------------------------
   // The one exported function
   // -------------------------------------------------------------
+
+  // The wire copy has Orientation=1; the frame header carries the real value
+  // so the info plate can still describe the keeper accurately.
+  root.orientationName = function (value) {
+    return ORIENTATION[value] || 'Unknown';
+  };
 
   root.readExif = function (bytes) {
     try {

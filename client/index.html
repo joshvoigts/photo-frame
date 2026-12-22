@@ -101,14 +101,14 @@
       padding: 0 4px;
     }
 
-    /* The hide button: a faint mark in the corner until a pointer comes
-       near it, so the wall shows a photo and not a toolbar. It stays
-       tappable at full size, and the confirmation dialog is the real
-       guard against a stray press. */
-    #hide {
+    /* Editing controls are hidden until a tap on the photo. They are small
+       and translucent, but only exist while that temporary editing overlay
+       is up; the usual frame is just the photograph. The confirmation dialog
+       on hide is the guard against a stray press. */
+    #hide,
+    #rotate {
       position: fixed;
       top: 8px;
-      right: 8px;
       z-index: 1;
       width: 40px;
       height: 40px;
@@ -121,14 +121,30 @@
       font: 22px/40px system-ui, sans-serif;
       -webkit-appearance: none;
       appearance: none;
-      opacity: 0.25;
+      opacity: 0.7;
       transition: opacity 0.2s;
       cursor: pointer;
     }
 
+    #hide {
+      right: 8px;
+    }
+
+    #rotate {
+      right: 56px;
+    }
+
+    #hide[hidden],
+    #rotate[hidden] {
+      display: none;
+    }
+
     #hide:hover,
     #hide:focus,
-    #hide:active {
+    #hide:active,
+    #rotate:hover,
+    #rotate:focus,
+    #rotate:active {
       opacity: 1;
     }
 
@@ -190,7 +206,8 @@
       <option value="newest">Newest first</option>
     </select>
   </div>
-  <button id="hide" type="button" title="Hide this photo" aria-label="Hide this photo">&times;</button>
+  <button id="rotate" type="button" title="Rotate final photo 90 degrees clockwise" aria-label="Rotate final photo 90 degrees clockwise" hidden>&#8635;</button>
+  <button id="hide" type="button" title="Hide this photo" aria-label="Hide this photo" hidden>&times;</button>
   <div id="info" hidden></div>
   <pre id="error" hidden></pre>
   <script>

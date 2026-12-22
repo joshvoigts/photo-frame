@@ -77,12 +77,17 @@ use image::{
 use std::{
   collections::{HashMap, HashSet, VecDeque},
   fs::{self, File},
-  io::{BufReader, BufWriter, Read, Write},
+  io::{BufReader, BufWriter, ErrorKind, Read, Write},
   path::{Path, PathBuf},
   sync::{Arc, Mutex},
   time::Duration,
 };
-use tokio::task;
+use tokio::{sync::Notify, task};
+
+/// Serializes thumbnail writes and rotation edits. Rotation holds this lock
+/// across keeper replacement and regeneration, so an older job cannot put a
+/// stale copy back afterwards.
+static WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 /// Long edge of a small copy, in pixels.
 ///
@@ -172,6 +177,8 @@ pub struct Demand {
   /// Every spelling a photograph can be asked for under, and the number it
   /// belongs to. Rebuilt from the current listing when the gallery changes.
   by_name: Mutex<HashMap<String, u32>>,
+  /// Wakes the worker to rescan the filesystem after a failed regeneration.
+  notify: Notify,
 }
 
 impl Demand {
@@ -193,7 +200,19 @@ impl Demand {
     Arc::new(Demand {
       focus: Mutex::new(VecDeque::new()),
       by_name: Mutex::new(Self::index(listing)),
+      notify: Notify::new(),
     })
+  }
+
+  /// Ask the worker to look for missing copies again. The scan derives the
+  /// work from the folder; no second pending list is needed.
+  pub fn wake(&self) {
+    self.notify.notify_one();
+  }
+
+  /// Wait for a wake-up from a rotation or another worker event.
+  pub async fn notified(&self) {
+    self.notify.notified().await;
   }
 
   fn index(listing: &[(u32, String)]) -> HashMap<String, u32> {
@@ -364,7 +383,7 @@ impl Maker {
     // Kept for the two failure lines, because the job itself goes into the
     // closure and takes its path with it.
     let keeper = job.keeper.clone();
-    match task::spawn_blocking(move || write(&job)).await {
+    match task::spawn_blocking(move || write_serialized(&job)).await {
       Ok(Ok(())) => Some(id),
       Ok(Err(err)) => {
         debug!("no small copy for {}: {err}", keeper.display());
@@ -377,6 +396,59 @@ impl Maker {
       }
     }
   }
+}
+
+/// The result of a keeper edit and its optional thumbnail update.
+pub(crate) struct EditResult {
+  pub orientation: u16,
+  pub thumbnail: Result<(), String>,
+}
+
+/// Edit a keeper and regenerate its small copy while excluding other
+/// thumbnail writers. Both possible thumbnail spellings are removed before
+/// the edit, so a crash leaves a missing copy rather than a stale one. The
+/// caller supplies the edit; this module supplies the thumbnail write.
+///
+/// The photo read/write lock is dropped by the edit closure after the keeper
+/// replacement, allowing new photo reads while the thumbnail is regenerated.
+/// The thumbnail write lock remains held until the new copy is in place.
+pub(crate) fn edit_and_remake(
+  job: Option<&Job>,
+  alternate: Option<&Path>,
+  edit: impl FnOnce() -> Result<u16, String>,
+) -> Result<EditResult, String> {
+  let _guard =
+    job.map(|_| WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner()));
+  if let Some(job) = job {
+    remove_rotation_copy(&job.thumb)?;
+    if let Some(alternate) = alternate {
+      if alternate != job.thumb {
+        remove_rotation_copy(alternate)?;
+      }
+    }
+  }
+  let orientation = edit()?;
+  let thumbnail = match job {
+    Some(job) => write(job),
+    None => Ok(()),
+  };
+  Ok(EditResult {
+    orientation,
+    thumbnail,
+  })
+}
+
+fn remove_rotation_copy(path: &Path) -> Result<(), String> {
+  match fs::remove_file(path) {
+    Ok(()) => Ok(()),
+    Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+    Err(err) => Err(format!("{}: {err}", path.display())),
+  }
+}
+
+fn write_serialized(job: &Job) -> Result<(), String> {
+  let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+  write(job)
 }
 
 /// The whole of one small copy: read, turn, shrink, write.
@@ -510,7 +582,7 @@ fn decode(path: &Path) -> Result<DynamicImage, String> {
 /// than left to the crate's own orientation handling because the mapping is a
 /// published table of eight lines, and a crate's rotation direction is exactly
 /// the sort of thing to hold still with a test rather than trust.
-fn turn(pixels: RgbaImage, orientation: u16) -> RgbaImage {
+pub(crate) fn turn(pixels: RgbaImage, orientation: u16) -> RgbaImage {
   // A mirror first, then a turn: of the eight cases three are mirrored, and the
   // two diagonal mirrorings are a mirror plus a quarter turn each.
   let turned = match orientation {
@@ -687,6 +759,69 @@ mod tests {
       .unwrap();
     let image = reader.decode().unwrap();
     (image.width(), image.height())
+  }
+
+  #[test]
+  fn rotation_edit_removes_both_thumbnail_spellings() {
+    let dir = scratch("rotate-edit");
+    let thumbs = dir.join("thumbs");
+    fs::create_dir_all(&thumbs).unwrap();
+    let keeper_path = dir.join("keeper.png");
+    keeper(&keeper_path);
+    let canonical = thumbs.join("keeper.jpg");
+    let alternate = thumbs.join("keeper.png");
+    fs::write(&canonical, b"old canonical").unwrap();
+    fs::write(&alternate, b"old alternate").unwrap();
+    let job = job(0, keeper_path.clone(), canonical.clone());
+    let rotating_path = keeper_path.clone();
+
+    let edited =
+      edit_and_remake(Some(&job), Some(&alternate), move || {
+        crate::exif_write::rotate_file(&rotating_path)
+      })
+      .unwrap();
+    assert_eq!(edited.orientation, 6);
+    edited.thumbnail.unwrap();
+    assert_eq!(
+      exif::orientation(&fs::read(&keeper_path).unwrap()),
+      6
+    );
+    assert_eq!(decode_size(&canonical), (213, 640));
+    assert!(!alternate.exists());
+    fs::remove_dir_all(&dir).ok();
+  }
+
+  #[test]
+  fn a_refused_edit_leaves_no_stale_thumbnail() {
+    let dir = scratch("rotate-refused");
+    let thumbs = dir.join("thumbs");
+    fs::create_dir_all(&thumbs).unwrap();
+    let canonical = thumbs.join("keeper.jpg");
+    let alternate = thumbs.join("keeper.png");
+    fs::write(&canonical, b"old canonical").unwrap();
+    fs::write(&alternate, b"old alternate").unwrap();
+    let job = job(0, dir.join("keeper.png"), canonical.clone());
+
+    let result =
+      edit_and_remake(Some(&job), Some(&alternate), || {
+        Err("refused".to_string())
+      });
+    assert!(result.is_err());
+    assert!(!canonical.exists());
+    assert!(!alternate.exists());
+    fs::remove_dir_all(&dir).ok();
+  }
+
+  #[tokio::test]
+  async fn a_wake_is_pending_for_the_worker() {
+    let demand = Demand::new(&[]);
+    demand.wake();
+    tokio::time::timeout(
+      Duration::from_millis(100),
+      demand.notified(),
+    )
+    .await
+    .unwrap();
   }
 
   /// The box is a maximum in one direction only, and the photograph's own

@@ -8,7 +8,7 @@ publish = false
 
 [dependencies]
 # Small copies for the wall, made here when the library has none. Only the
-# four formats the scan takes, and only what is needed to decode them and
+# formats the scan takes, and only what is needed to decode them and
 # write a JPEG out: no default features, so no TIFF, no HDR, no extra
 # decoders for formats this frame would not walk into a library in the first
 # place. This is the frame's one dependency that decodes pixels rather than
@@ -17,7 +17,6 @@ image = { version = "0.25", default-features = false, features = [
   "jpeg",
   "png",
   "gif",
-  "webp",
 ] }
 # The same EXIF reader photo-collect uses, so a caption search sees the
 # ImageDescription and provenance packet written by the ingest. It is only

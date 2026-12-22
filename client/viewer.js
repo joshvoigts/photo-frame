@@ -3,9 +3,9 @@
 // ---------------------------------------------------------------
 // Photo frame client.
 //
-// The server is a catalog: it hands over the bytes of whichever photo a
-// display asks for, and answers explicit tile-view keyword searches. Everything
-// else happens here. This
+// The server is a catalog and owns persistent EXIF edits: it hands over an
+// orientation-neutral copy of whichever photo a display asks for, with the
+// real orientation in the frame header, and answers tile-view searches. This
 // page keeps its own clock, its own place in the library, its own order for
 // it and its own cache, so a display that is swiping quickly is never waiting
 // behind another display's render, one display moving on never drags the
@@ -180,7 +180,8 @@ var TICK = 500;
 var STALL = 30 * 1000;
 
 // Frame header: the photo's id, little endian.
-var HEADER = 4;
+// id (u32), EXIF orientation (u16), then the orientation-neutral file bytes.
+var HEADER = 6;
 
 // The clock every timer here reads. `performance.now()` is monotonic, so
 // a device that corrects its wall clock mid-slide neither stalls nor
@@ -218,6 +219,10 @@ var view = {
 };
 var loaded = false; // true once the server has said what it has
 var infoUntil = 0; // when the plate takes itself down, 0 while it is off
+// The editing controls have their own temporary overlay. Keeping this separate
+// from the info plate means a tap reveals just two small buttons, not a wall of
+// EXIF text. Like the plate, it expires rather than leaving chrome on the wall.
+var editUntil = 0;
 var infoBox = document.querySelector('#info');
 var searchBox = document.querySelector('#search');
 var sortBox = document.querySelector('#sort-select');
@@ -254,6 +259,16 @@ var sort = 0;
 // sort, a hide, or a display next door choosing a different order cannot
 // make a held bitmap name the wrong picture.
 var cache = new Map();
+// A rotation announcement invalidates older frames and decoded images. The
+// orientation is checked as well as the revision so a late old frame cannot
+// overwrite the photo the server just published.
+var refreshOrientation = {};
+var revisions = {};
+var epoch = 0;
+
+function revisionOf(id) {
+  return epoch + '/' + (revisions[id] || 0);
+}
 // id -> a small copy, loaded over HTTP, for the wall and nothing else. The
 // wall is the one place this frame wants six pictures at once rather than
 // one, and a thumbnail is a kilobyte where a keeper is a megabyte — so a
@@ -320,6 +335,7 @@ var tap = null;
 var touchedAt = 0;
 var socket = null;
 var hideButton = document.querySelector('#hide');
+var rotateButton = document.querySelector('#rotate');
 
 // ---------------------------------------------------------------
 // The library, and the order this display puts it in
@@ -746,19 +762,43 @@ function drawPhoto() {
 // It is also far less to hold. A decoded photo costs four bytes a pixel
 // at the size it arrived; this costs four bytes a pixel at the size it is
 // shown, which on a wall display is a fraction of it.
-function scaleFor(photo) {
-  var nw = photo.naturalWidth;
-  var nh = photo.naturalHeight;
-  var scale = Math.min(W / nw, H / nh);
+function scaleFor(photo, orientation) {
+  var nw = photo.naturalWidth || photo.width;
+  var nh = photo.naturalHeight || photo.height;
+  if (orientation < 1 || orientation > 8) orientation = 1;
+  // The wire copy is orientation-neutral, so this is always the raw stored
+  // bitmap and our transform is the only one applied.
+  var swap = orientation >= 5 && orientation <= 8;
+  var ow = swap ? nh : nw;
+  var oh = swap ? nw : nh;
+  var scale = Math.min(W / ow, H / oh);
   // Device pixels rather than CSS pixels, so the blit during a swipe
   // lands one to one and the browser resamples nothing at all.
-  var w = Math.max(1, Math.round(nw * scale * DPR));
-  var h = Math.max(1, Math.round(nh * scale * DPR));
+  var w = Math.max(1, Math.round(ow * scale * DPR));
+  var h = Math.max(1, Math.round(oh * scale * DPR));
   var out = document.createElement('canvas');
   out.width = w;
   out.height = h;
   var og = out.getContext('2d');
-  og.drawImage(photo, 0, 0, w, h);
+  if (orientation !== 1) {
+    // Map the raw source rectangle directly into the oriented output
+    // rectangle. The matrix includes mirroring as well as the four turns;
+    // this is one resample, not a rotate-after-scale pass.
+    var m = orientationMatrix(orientation);
+    var sx = w / ow;
+    var sy = h / oh;
+    og.setTransform(
+      sx * m[0],
+      sy * m[2],
+      sx * m[1],
+      sy * m[3],
+      w / 2 - sx * (m[0] * nw / 2 + m[1] * nh / 2),
+      h / 2 - sy * (m[2] * nw / 2 + m[3] * nh / 2)
+    );
+    og.drawImage(photo, 0, 0);
+  } else {
+    og.drawImage(photo, 0, 0, w, h);
+  }
   // Make the scale happen here, rather than at the first draw.
   //
   // `drawImage` into a canvas that is not on screen is queued, not done.
@@ -778,7 +818,44 @@ function scaleFor(photo) {
     // A canvas the browser refuses to read is still one it will draw. All
     // that is lost is the head start.
   }
+  if (photo.close) photo.close();
   return out;
+}
+
+// Row-major transform from stored pixels to their EXIF-displayed shape.
+function orientationMatrix(orientation) {
+  switch (orientation) {
+    case 2: return [-1, 0, 0, 1];
+    case 3: return [-1, 0, 0, -1];
+    case 4: return [1, 0, 0, -1];
+    case 5: return [0, 1, 1, 0];
+    case 6: return [0, -1, 1, 0];
+    case 7: return [0, -1, -1, 0];
+    case 8: return [0, 1, -1, 0];
+    default: return [1, 0, 0, 1];
+  }
+}
+
+// The server sends orientation-neutral bytes and puts the real orientation
+// in the frame header. Every browser therefore takes the same raw Image path;
+// only our renderer applies the EXIF transform.
+function decodePhoto(bytes, type, callback) {
+  var blob = new Blob([bytes], { type: type });
+  loadPhoto(blob, callback);
+}
+
+function loadPhoto(blob, callback) {
+  var url = URL.createObjectURL(blob);
+  var photo = new Image();
+  photo.onload = function () {
+    URL.revokeObjectURL(url);
+    callback(photo);
+  };
+  photo.onerror = function () {
+    URL.revokeObjectURL(url);
+    callback(null);
+  };
+  photo.src = url;
 }
 
 // One photo, laid out centred and then pulled `dx` pixels sideways. One
@@ -836,12 +913,19 @@ function easeOut(t) {
 // instead, not the canvas.
 function drawOverlays() {}
 
-// The hide button belongs to one photo. Over a wall there is no single photo
-// to hide, so the × goes away with the glass rather than sitting there asking
-// a question nothing can answer. Written only when it changes, like the plate.
+// The editing buttons belong to one photo and only exist while the temporary
+// editing overlay is up. Over a wall there is no single photo to rotate or
+// hide, so both go away with the glass rather than sitting there asking a
+// question nothing can answer. Written only when they change, like the plate.
 function renderChrome() {
   var wall = browsing();
-  if (hideButton.hidden !== wall) hideButton.hidden = wall;
+  var editing = editingVisible() && !wall;
+  if (hideButton && hideButton.hidden !== !editing) {
+    hideButton.hidden = !editing;
+  }
+  if (rotateButton && rotateButton.hidden !== !editing) {
+    rotateButton.hidden = !editing;
+  }
   if (wallControls) {
     if (wallControls.hidden !== !wall) wallControls.hidden = !wall;
     var height = stripH() + 'px';
@@ -905,6 +989,26 @@ function toggleInfo() {
   setInfo(infoUntil === 0);
 }
 
+// A tap opens a small editing overlay, independently of the info plate. The
+// timestamp is the whole mode: there is no second boolean to get out of sync,
+// and the clock can take the controls away without a separate hide animation.
+function editingVisible() {
+  return editUntil !== 0 && now() < editUntil;
+}
+
+function setEditing(on) {
+  editUntil = on ? now() + INFO_FOR : 0;
+  renderChrome();
+}
+
+function toggleEditing() {
+  var on = !editingVisible();
+  setEditing(on);
+  // Giving somebody four taps to get a photo straight is more important than
+  // letting the slideshow move underneath them. Use the same hold as a swipe.
+  if (on) hold();
+}
+
 function hint(text) {
   g.fillStyle = '#555555';
   g.font = Math.round(H / 26) + 'px system-ui, sans-serif';
@@ -927,6 +1031,10 @@ function tick() {
   var t = now();
   if (infoUntil !== 0 && t >= infoUntil) {
     infoUntil = 0;
+  }
+  if (editUntil !== 0 && t >= editUntil) {
+    editUntil = 0;
+    renderChrome();
   }
   // The wall is a detour, not a destination. Like the plate it takes
   // itself away once whoever opened it has stopped, and the frame goes
@@ -1046,6 +1154,9 @@ function land() {
   var dir = slide.dir;
   slide = null;
   if (dir === 0) return;
+  // Touch paging lands here rather than going through advance(). Do not leave
+  // the old photo's editing buttons sitting over the new one.
+  setEditing(false);
   view.index = neighbour(view.index, dir);
   view.changedAt = now();
   prefetch();
@@ -1097,6 +1208,7 @@ function step() {
 // way as one that watched the clock, and an hour of slides is never
 // animated.
 function advance(delta) {
+  if (delta !== 0) setEditing(false);
   view.index = neighbour(view.index, delta);
   prefetch();
 }
@@ -1201,6 +1313,7 @@ function zoomTo(to, from) {
 function openWall() {
   if (count() === 0) return;
   setInfo(false);
+  setEditing(false);
   // The wall opens on the photo the glass was showing, wherever in the
   // library that leaves it: a wall that always came back to the first row
   // would strand the photograph somebody had just been looking at, and leave
@@ -1230,6 +1343,7 @@ function closeWall() {
 // photos — including where it was scrolled to, which the new order has no
 // reason to want.
 function dropGestures() {
+  editUntil = 0;
   drag = null;
   slide = null;
   pinch = null;
@@ -1494,8 +1608,12 @@ function askThumb(id) {
   var name = names[id];
   if (!name) return;
   thumbAsked[id] = true;
+  var revision = revisionOf(id);
   var photo = new Image();
   photo.onload = function () {
+    // A rotation or removal may have invalidated this request while the
+    // image was in flight. Do not resurrect its old tile afterwards.
+    if (revision !== revisionOf(id)) return;
     thumbs.set(id, photo);
     invalidateSheet();
     requestPaint();
@@ -1837,32 +1955,37 @@ function askFor(id) {
 }
 
 // What the file says about itself, read out of the bytes that just
-// arrived. The server sends a photo untouched and looks at none of it,
-// so the display already holds every EXIF block it will ever see; this
-// is the same Uint8Array the decoder is handed, read once on the way
-// past. `readExif` cannot throw — a photo with no EXIF, or one whose
-// block is malformed, simply contributes no lines — because an exception
-// here would reach the page's error handler and paint red over a photo
-// that arrived fine.
-function readMeta(id, bytes) {
+// arrived. The server neutralizes only the orientation tag for the wire;
+// the remaining EXIF block is preserved and read here, out of the same
+// Uint8Array the decoder is handed. The frame header supplies the real
+// orientation for rendering and for the plate's Orientation line.
+// `readExif` cannot throw — a photo with no EXIF, or one whose block is
+// malformed, simply contributes no lines — because an exception here would
+// reach the page's error handler and paint red over a photo that arrived fine.
+function readMeta(id, bytes, orientation) {
   if (typeof readExif !== 'function') return;
+  // Replace even an empty result: a refreshed file may have lost or gained
+  // metadata, and an old plate must not survive underneath it.
   var lines = readExif(bytes);
-  if (!lines.length) return;
+  if (orientation !== undefined && typeof orientationName === 'function') {
+    for (var i = 0; i < lines.length; i++) {
+      if (lines[i].label === 'Orientation') {
+        lines[i].value = orientationName(orientation);
+      }
+    }
+  }
   metas.set(id, lines);
   if (id === current()) renderInfo();
 }
 
-// The type of the bytes a photo arrived as. The server forwards the file
-// untouched, so this is whichever of the four the library holds, and
-// naming it is worth the few lines: a blob that claims to be a JPEG and
-// is not may be refused rather than sniffed.
+// The type of the bytes a photo arrived as. Metadata normalization does not
+// change the format, so this is whichever of the three the library holds, and
+// naming it is worth the few lines: a blob that claims to be a JPEG and is
+// not may be refused rather than sniffed.
 function mime(b) {
   if (b[0] === 0xff && b[1] === 0xd8) return 'image/jpeg';
   if (b[0] === 0x89 && b[1] === 0x50) return 'image/png';
   if (b[0] === 0x47 && b[1] === 0x49) return 'image/gif';
-  if (b[0] === 0x52 && b[1] === 0x49 && b[8] === 0x57 && b[9] === 0x45) {
-    return 'image/webp';
-  }
   return 'application/octet-stream';
 }
 
@@ -1870,6 +1993,7 @@ function onFrame(buffer) {
   if (buffer.byteLength <= HEADER) return;
   var head = new DataView(buffer);
   var id = head.getUint32(0, true);
+  var orientation = head.getUint16(4, true);
   // A hide may have landed while this was being read, so the id can name a
   // photo that is no longer there. Anything not asked for is not ours to
   // keep — and unlike a position, an id cannot have quietly moved onto a
@@ -1879,24 +2003,25 @@ function onFrame(buffer) {
     delete asked[id];
     return;
   }
-  // Hand the bytes to an Image so the browser's own decoder does the
-  // decode, and scale it down to the glass in the same breath. Scaling
-  // here rather than at the first draw is the whole point: a photo that
-  // is scaled when it lands is a canvas by the time anything wants it,
-  // and a canvas blits one to one. A Uint8Array is the Blob part older
-  // Safari takes without argument; a bare ArrayBuffer is not always one.
+  // A rotation announcement expects this orientation. Ignore an older frame
+  // without spending the newer want; the replacement is already on the wire.
+  var expected = refreshOrientation[id];
+  if (expected !== undefined && expected !== orientation) return;
+  var revision = revisionOf(id);
   var bytes = new Uint8Array(buffer.slice(HEADER));
-  readMeta(id, bytes);
-  var blob = new Blob([bytes], { type: mime(bytes) });
-  var url = URL.createObjectURL(blob);
-  var photo = new Image();
-  photo.onload = function () {
-    URL.revokeObjectURL(url);
-    // Only now is the want spent. Until the bitmap exists the id is
-    // still marked, so a photo that takes a second to decode is not read
-    // off the disk again on the next tick.
+  decodePhoto(bytes, mime(bytes), function (photo) {
+    if (!photo || revision !== revisionOf(id)) {
+      if (photo && photo.close) photo.close();
+      return;
+    }
+    // Keep the expected orientation as a tombstone. A delayed frame from
+    // before this rotation must not pass merely because a newer want is in
+    // flight; the next rotation announcement replaces it.
+    // Only now is the want spent. Until the bitmap exists the id is still
+    // marked, so a slow decode is not requested again on every tick.
     delete asked[id];
-    cache.set(id, scaleFor(photo));
+    readMeta(id, bytes, orientation);
+    cache.set(id, scaleFor(photo, orientation));
     trim();
     // Paint when the photo that just landed is the one on the glass, or
     // the one coming into the gap — which is the same test, since the
@@ -1907,14 +2032,7 @@ function onFrame(buffer) {
       invalidateSheet();
       requestPaint();
     }
-  };
-  photo.onerror = function () {
-    URL.revokeObjectURL(url);
-    // Left in `asked` on purpose: a photo that will not decode is asked
-    // for once and then left to stay black, rather than being read off
-    // the disk again every half second for as long as the server runs.
-  };
-  photo.src = url;
+  });
 }
 
 // How far apart two places are, around the loop: paging forward from the
@@ -2032,6 +2150,9 @@ function onWelcome(msg) {
     cache.clear();
     metas.clear();
     thumbs.clear();
+    epoch += 1;
+    revisions = {};
+    refreshOrientation = {};
     view.index = 0;
   }
   searchMatches = localMatches(query);
@@ -2078,6 +2199,8 @@ function onRemoved(id) {
   // slid into that place.
   cache.delete(id);
   metas.delete(id);
+  revisions[id] = (revisions[id] || 0) + 1;
+  delete refreshOrientation[id];
   delete names[id];
   delete asked[id];
   // The glass was showing the photo that went: let `reveal` pick the next
@@ -2129,6 +2252,8 @@ function onMessage(text) {
   if (msg.type === 'welcome') onWelcome(msg);
   else if (msg.type === 'removed') onRemoved(msg.id);
   else if (msg.type === 'thumb') onThumb(msg.id);
+  else if (msg.type === 'rotated') onRotated(msg.id, msg.orientation);
+  else if (msg.type === 'rotate_error') onRotateError(msg);
   else if (
     msg.type === 'search' && msg.q === query &&
     msg.generation === searchSent
@@ -2208,6 +2333,7 @@ function onTouchStart(event) {
     // this instant, which is the only moment worth paying six blits in.
     dropPull();
     setInfo(false);
+    setEditing(false);
     // A finger that had landed first, choosing or scrolling, is not one any
     // more: two fingers are a pinch, and the coordinates it is holding belong
     // to a different touch. Whatever the wall had reached is where it stops.
@@ -2240,9 +2366,11 @@ function onTouchStart(event) {
   // is the photo that is actually on the glass.
   slide = null;
   var first = event.touches[0];
+  var startedAt = now();
   drag = {
     x0: first.clientX,
     y0: first.clientY,
+    startedAt: startedAt,
     dx: 0,
     dy: 0,
     // Settled once and then held, so a drag that starts level and turns
@@ -2250,7 +2378,7 @@ function onTouchStart(event) {
     axis: null,
     vx: 0,
     lastX: first.clientX,
-    at: now(),
+    at: startedAt,
   };
   // The travel that was dropped above leaves the glass holding a photo
   // part-way across, and the state now says zero. Say so now rather than
@@ -2333,6 +2461,7 @@ function onTouchEnd(event) {
   var vx = drag.vx;
   var axis = drag.axis;
   var liftedAt = drag.at;
+  var startedAt = drag.startedAt;
   drag = null;
   // Horizontal leads: a page, whatever else the finger did vertically.
   if (axis === 'x') {
@@ -2345,7 +2474,22 @@ function onTouchEnd(event) {
   // Vertical has to lead by more than that and clear its own longer bar.
   // Up shows the plate and down hides it, the way the Photos app does.
   if (Math.abs(dy) >= SWIPE_V && Math.abs(dy) >= Math.abs(dx) * LEAD) {
+    setEditing(false);
     setInfo(dy < 0);
+    return;
+  }
+  // A stationary tap is the editing overlay's gesture. It has to be a real
+  // tap, not the end of a small drag: paging and the info swipe have already
+  // claimed their axes above. `settled()` also prevents a tap from naming a
+  // photo that is still arriving or halfway through a page.
+  if (
+    axis === null &&
+    Math.abs(dx) < TAP &&
+    Math.abs(dy) < TAP &&
+    now() - startedAt <= TAP_MS &&
+    settled()
+  ) {
+    toggleEditing();
   }
 }
 
@@ -2458,8 +2602,9 @@ function onKeyDown(event) {
     // to whichever of the two views is not on the glass. From a photo that
     // reads as "get me out of this full-bleed thing", which is the same
     // instinct as zooming out of it, and from the wall it reads exactly as
-    // it looks.
-    if (browsing()) closeWall();
+    // it looks. If editing is open, Escape closes that small overlay first.
+    if (!browsing() && editingVisible()) setEditing(false);
+    else if (browsing()) closeWall();
     else openWall();
   } else if (event.key === 'Enter') {
     // The wall is only for viewing, so there is nothing to confirm on it:
@@ -2474,7 +2619,9 @@ function onKeyDown(event) {
     if (browsing()) nudgeWall(wallStep());
   } else if (event.key === 'ArrowRight') page(1);
   else if (event.key === 'ArrowLeft') page(-1);
-  else if (event.key === 'i' || event.key === 'I') {
+  else if (event.key === 'r' || event.key === 'R') {
+    if (!browsing()) onRotateClick();
+  } else if (event.key === 'i' || event.key === 'I') {
     // The keyboard half of the info toggle; a touch display swipes up and
     // down instead (see onTouchEnd()). The plate names one photo, so it
     // stays down while the wall is up.
@@ -2482,18 +2629,23 @@ function onKeyDown(event) {
   }
 }
 
-// A mouse reaching for a cell, on the same arithmetic a tap uses. iOS
-// fires a click of its own a moment after a tap, and the touch path has
-// already answered that one, so a device with a finger in it never comes
-// through here.
+// A mouse gets the same choices as a tap: a cell on the wall, or the editing
+// overlay on a photo. iOS fires a click of its own a moment after a tap, and
+// the touch path has already answered that one, so a device with a finger in
+// it never comes through here.
 function onClick(event) {
   // `ontouchstart` on its own is not enough: an iPad on iPadOS 13 and
   // later will happily tell you it is a Mac.
   if (window.ontouchstart !== undefined || navigator.maxTouchPoints > 0) {
     return;
   }
-  if (!atWall()) return;
-  chooseAt(event.clientX, event.clientY);
+  if (atWall()) {
+    chooseAt(event.clientX, event.clientY);
+    return;
+  }
+  // A mouse gets the same tap-to-edit gesture as a finger. Touch devices
+  // return above so their synthetic click cannot toggle it a second time.
+  if (!browsing() && settled()) toggleEditing();
 }
 
 // A mouse wheel over the wall, for the laptop the test pages get opened on
@@ -2537,6 +2689,41 @@ function settled() {
   );
 }
 
+function onRotated(id, orientation) {
+  // Invalidate both asynchronous decode generations and the expected wire
+  // orientation. Keep the old full-size bitmap visible until its replacement
+  // arrives, but force a want even though that bitmap is still cached.
+  revisions[id] = (revisions[id] || 0) + 1;
+  refreshOrientation[id] = orientation;
+  thumbs.delete(id);
+  delete thumbAsked[id];
+  metas.delete(id);
+  invalidateSheet();
+  delete asked[id];
+  if (send({ type: 'want', id: id })) asked[id] = true;
+  if (id === current()) renderInfo();
+  requestPaint();
+}
+
+function onRotateError(msg) {
+  // A failed persistent edit needs to be visible; a canvas hint would be
+  // erased by the next slideshow paint.
+  if (window.alert) {
+    window.alert('Could not rotate photo: ' + (msg.message || 'server refused'));
+  }
+}
+
+function onRotateClick() {
+  if (!settled()) return;
+  var id = current();
+  if (!send({ type: 'rotate', id: id })) return;
+  // Keep the controls up for another minute after each adjustment, and hold
+  // the slideshow so a photo cannot change beneath the next tap.
+  setEditing(true);
+  hold();
+  requestPaint();
+}
+
 function onHideClick() {
   if (!settled()) return;
   var id = current();
@@ -2557,6 +2744,9 @@ window.addEventListener('orientationchange', function () {
 });
 window.addEventListener('keydown', onKeyDown);
 hideButton.addEventListener('click', onHideClick, false);
+if (rotateButton) {
+  rotateButton.addEventListener('click', onRotateClick, false);
+}
 if (searchBox) {
   searchBox.addEventListener('input', onSearchInput, false);
   searchBox.addEventListener('change', onSearchChange, false);

@@ -12,37 +12,27 @@
 //!
 //! ## Why the frame needs it
 //!
-//! For the keepers it does not, and that is a deliberate arrangement rather
-//! than an oversight: the display reads the same tag out of the same bytes
-//! (`client/exif.js`) and turns the picture while it scales it
-//! (`scaleFor` in `client/viewer.js`). The display has to, because iOS 9's
-//! canvas ignores the tag and paints the raw pixels, so a portrait taken on a
-//! phone lands on its side — while every modern browser quietly applies the
-//! tag on its own and looks correct. One rule, read where the drawing happens,
-//! and it is right on both.
+//! Keepers carry the tag, and the display must honor it: iOS 9's canvas can
+//! paint the raw pixels while a modern browser applies the tag itself. The
+//! wire protocol therefore carries the real orientation in the frame header
+//! and sends an orientation-neutral copy of the bytes. `scaleFor` in
+//! `client/viewer.js` applies the transform during its one scale, on every
+//! browser, without a second browser-side rotation.
 //!
 //! Small copies are different, and this is the reason the tag is read here at
-//! all. A generated thumbnail is a file the frame *writes*, and a thumbnail
-//! that carries an orientation note has two problems: the note is one more
-//! thing the display has to remember to apply to a tile — and `bake` draws
-//! tiles with a plain `drawImage`, so it does not, and a sideways keeper
-//! written to a sideways thumb is a sideways tile on every display in the
-//! house. So the turn is baked into the pixels and no note is written at all.
-//! A small copy is then correct by construction, on a browser that reads
-//! orientation and on one that ignores it, because there is nothing left to
-//! read.
+//! all. A generated thumbnail is a file the frame *writes*, and `bake` draws
+//! tiles with a plain `drawImage`. The turn is therefore baked into the tile's
+//! pixels and no orientation note is written, making it correct on browsers
+//! that do and do not honor EXIF.
 //!
-//! ## Why this is not done by rewriting the keepers
+//! ## Persistent rotation
 //!
-//! It cannot be done to the tag alone. The tag is a true statement about
-//! pixels that stay where they are: setting it to 1 without turning the file
-//! leaves a sideways picture that *every* viewer now shows sideways, and that
-//! it once said 6 is nowhere left to be found. The only honest rewrite is to
-//! turn the pixels and then set the tag, which means decoding and re-encoding
-//! every photograph in somebody's library to fix a bug in one old browser —
-//! lossy, slow, and the frame writes exactly one thing today: a rename into
-//! `exclude/`. The keepers keep their note, the display keeps turning them,
-//! and the files the frame makes arrive already straight.
+//! `exif_write.rs` composes a requested clockwise turn with the tag already in
+//! the keeper and updates that tag without decoding or re-encoding pixels.
+//! Existing entries are changed in place; a minimal block is added only when
+//! there is no EXIF block. The wire normalization described above is separate
+//! from that persistent edit: it affects only the bytes sent to a display, not
+//! the keeper on disk.
 
 /// `Orientation`'s tag number, and the only tag worth the walk.
 const ORIENTATION: u16 = 0x0112;

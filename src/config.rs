@@ -21,7 +21,8 @@ use std::{
 /// copies is indistinguishable from a folder of keepers the moment a walk is
 /// inside one, and a walk that is never aimed there cannot make the mistake.
 ///
-/// The same position settles the hide, the only thing the frame writes. A
+/// The same position settles the hide, the only operation that changes
+/// library membership. Rotate separately edits EXIF metadata in place. A
 /// rename from `final/` into a sibling cannot cross a mount point, and cannot
 /// land in a folder `photo-collect` will not read — which is what a separately
 /// configured exclude folder allowed, and a hide into a folder nobody reads is

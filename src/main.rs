@@ -2,6 +2,7 @@
 mod log;
 mod config;
 mod exif;
+mod exif_write;
 mod gallery;
 mod icon;
 mod library;
@@ -101,10 +102,9 @@ async fn main() -> io::Result<()> {
   let listener = TcpListener::bind(&cfg.addr).await?;
   println!("photo frame on http://{}", cfg.addr);
 
-  // The gallery is shared by every connection and mutated by hide, so it
-  // sits behind a lock. Nothing is held across an await: the only slow
-  // work — reading a photo — happens on a blocking thread that was handed
-  // a path, not the gallery.
+  // The gallery is shared by every connection and mutated by hide and rotate,
+  // so it sits behind a lock. Slow file work happens on blocking threads; the
+  // gallery lock itself is not held while a photo is read or decoded.
   let gallery = Arc::new(Mutex::new(Gallery::new(
     library,
     exclude,
@@ -140,7 +140,7 @@ async fn main() -> io::Result<()> {
     // thousand cloned paths once an hour would be silly.
     let jobs = Arc::new(thumb::jobs(&listing, &root, &dir));
     tokio::spawn(async move {
-      let mut maker = Maker::new(jobs.clone(), demand);
+      let mut maker = Maker::new(jobs.clone(), demand.clone());
       loop {
         // Which photographs still lack a copy. Off the event loop: this server
         // runs its whole loop on one thread, and a stat per photograph inside
@@ -174,9 +174,12 @@ async fn main() -> io::Result<()> {
             gallery.lock().await.small_copy(id);
           }
         }
-        // Nothing owed. One thing still reaches this line: a copy deleted
-        // outside the frame, by a rebuild or by somebody tidying the folder.
-        tokio::time::sleep(thumb::RESWEEP).await;
+        // Normally rest for an hour. A failed rotation wakes us immediately;
+        // either way the next pass derives missing copies from the folder.
+        tokio::select! {
+          _ = tokio::time::sleep(thumb::RESWEEP) => {}
+          _ = demand.notified() => {}
+        }
       }
     });
   }

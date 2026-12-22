@@ -57,6 +57,7 @@
       <option value="newest">Newest first</option>
     </select>
   </div>
+  <button id="rotate" type="button">&#8635;</button>
   <button id="hide" type="button">&times;</button>
   <div id="info" hidden></div>
 
@@ -192,6 +193,10 @@
       shown = -1;
       waitingSince = 0;
       infoUntil = 0;
+      editUntil = 0;
+      refreshOrientation = {};
+      revisions = {};
+      epoch += 1;
       drag = null;
       slide = null;
       pinch = null;
@@ -224,7 +229,7 @@
       return c;
     }
 
-    function hold(list) {
+    function holdFrames(list) {
       for (var i = 0; i < list.length; i++) {
         cache.set(list[i], frame(400, 300));
       }
@@ -237,6 +242,195 @@
       }
       return missing;
     }
+
+    // ---------------------------------------------------------
+    // Persistent rotation and the tap-to-edit overlay
+    // ---------------------------------------------------------
+
+    glass(400, 300);
+    reset(20, 10);
+    holdFrames([10]);
+    shown = 10;
+    renderChrome();
+    check('the frame starts without editing controls', hideButton.hidden, true);
+    check('and without a rotate button', rotateButton.hidden, true);
+    check('and without the info plate', infoUntil, 0);
+
+    onTouchStart({ touches: [{ clientX: 100, clientY: 100 }] });
+    onTouchEnd({ touches: [] });
+    check('a stationary tap opens editing', editingVisible(), true);
+    check('and does not open the info plate', infoUntil, 0);
+    renderChrome();
+    check('the hide button is available while editing', hideButton.hidden, false);
+    check('and the rotate button is too', rotateButton.hidden, false);
+
+    onTouchStart({ touches: [{ clientX: 100, clientY: 100 }] });
+    onTouchEnd({ touches: [] });
+    check('a second stationary tap closes editing', editingVisible(), false);
+    renderChrome();
+    check('and makes the frame chromeless again', hideButton.hidden, true);
+
+    onTouchStart({ touches: [{ clientX: 100, clientY: 100 }] });
+    onTouchMove({
+      touches: [{ clientX: 160, clientY: 100 }],
+      preventDefault: function () {},
+    });
+    onTouchEnd({ touches: [] });
+    check('a drag does not open editing', editingVisible(), false);
+
+    reset(20, 10);
+    holdFrames([10]);
+    shown = 10;
+    setEditing(true);
+    onTouchStart({ touches: [{ clientX: 100, clientY: 100 }] });
+    onTouchMove({
+      touches: [{ clientX: 100, clientY: 30 }],
+      preventDefault: function () {},
+    });
+    onTouchEnd({ touches: [] });
+    check('an info swipe dismisses editing', editingVisible(), false);
+    check('and shows the info plate instead', infoUntil !== 0, true);
+
+    reset(20, 10);
+    holdFrames([10]);
+    shown = 10;
+    setEditing(true);
+    slide = { dir: 1, from: 0, to: -pitch(), at: now(), ms: 1 };
+    land();
+    check('touch paging dismisses editing', editingVisible(), false);
+    check('and moves to the next photo', current(), 11);
+
+    reset(20, 10);
+    holdFrames([10]);
+    shown = 10;
+    view.pausedUntil = 0;
+    var previousSocket = socket;
+    var sent = [];
+    socket = {
+      readyState: WebSocket.OPEN,
+      send: function (text) { sent.push(text); },
+    };
+    onRotateClick();
+    check('rotate asks the server for a persistent edit',
+      JSON.parse(sent[0]).type, 'rotate');
+    check('and names the current photo', JSON.parse(sent[0]).id, 10);
+    check('and holds the slideshow', view.pausedUntil > now(), true);
+    check('and opens the editing controls', editingVisible(), true);
+    onRotateClick();
+    check('another press sends another server rotation', sent.length, 2);
+    socket = previousSocket;
+
+    reset(20, 10);
+    holdFrames([10]);
+    shown = 10;
+    thumbs.set(10, frame(20, 20));
+    thumbAsked[10] = true;
+    sent = [];
+    socket = {
+      readyState: WebSocket.OPEN,
+      send: function (text) { sent.push(text); },
+    };
+    onRotated(10, 6);
+    check('rotation invalidates the small copy', thumbs.has(10), false);
+    check('and its request latch', thumbAsked[10], undefined);
+    check('and asks for a fresh full photo',
+      JSON.parse(sent[0]).type, 'want');
+    check('and remembers the expected orientation', refreshOrientation[10], 6);
+    check('and advances the decode revision', revisions[10], 1);
+    socket = previousSocket;
+
+    reset(20, 10);
+    holdFrames([10]);
+    shown = 10;
+    asked[10] = true;
+    refreshOrientation[10] = 6;
+    var oldDecode = decodePhoto;
+    var decodeCalls = 0;
+    decodePhoto = function () { decodeCalls += 1; };
+    var lateBuffer = new ArrayBuffer(HEADER + 1);
+    var lateHeader = new DataView(lateBuffer);
+    lateHeader.setUint32(0, 10, true);
+    lateHeader.setUint16(4, 1, true);
+    onFrame(lateBuffer);
+    check('a late frame with the old orientation is ignored', decodeCalls, 0);
+    check('and the replacement want stays pending', asked[10], true);
+    decodePhoto = oldDecode;
+
+    same('EXIF orientation six is a clockwise quarter-turn',
+      orientationMatrix(6), [0, -1, 1, 0]);
+    same('EXIF orientation five includes a mirror',
+      orientationMatrix(5), [0, 1, 1, 0]);
+    var oldW = W;
+    var oldH = H;
+    var oldDPR = DPR;
+    glass(100, 100);
+    DPR = 1;
+    var plain = scaleFor(frame(400, 200), 1);
+    var turned = scaleFor(frame(400, 200), 6);
+    check('the unrotated photo fits the box', plain.width, 100);
+    check('and keeps its centred height', plain.height, 50);
+    check('manual EXIF rotation fits the rotated width', turned.width, 50);
+    check('and the rotated height', turned.height, 100);
+    W = oldW;
+    H = oldH;
+    DPR = oldDPR;
+
+    (function () {
+      var previousW = W;
+      var previousH = H;
+      var previousDPR = DPR;
+      var raw = frame(2, 3);
+      var rg = raw.getContext('2d');
+      var colors = [
+        [255, 0, 0, 255], [0, 255, 0, 255],
+        [0, 0, 255, 255], [255, 255, 0, 255],
+        [255, 0, 255, 255], [0, 255, 255, 255],
+      ];
+      for (var i = 0; i < 6; i++) {
+        rg.fillStyle = 'rgb(' + colors[i].slice(0, 3).join(',') + ')';
+        rg.fillRect(i % 2, Math.floor(i / 2), 1, 1);
+      }
+      // The Node harness deliberately has a no-op canvas. Run the pixel
+      // assertions on the display, where the fixture really has pixels.
+      if (rg.getImageData(0, 0, 1, 1).data[3] !== 255) return;
+      function pixels(image) {
+        var context = image.getContext('2d');
+        var out = [];
+        for (var y = 0; y < image.height; y++) {
+          var row = [];
+          for (var x = 0; x < image.width; x++) {
+            var d = context.getImageData(x, y, 1, 1).data;
+            row.push([d[0], d[1], d[2], d[3]]);
+          }
+          out.push(row);
+        }
+        return out;
+      }
+      W = 3;
+      H = 2;
+      DPR = 1;
+      same('manual clockwise rendering puts the corners in the right places',
+        pixels(scaleFor(raw, 6)), [
+          [colors[4], colors[2], colors[0]],
+          [colors[5], colors[3], colors[1]],
+        ]);
+      W = 2;
+      H = 3;
+      DPR = 1;
+      same('manual mirroring puts the corners in the right places',
+        pixels(scaleFor(raw, 2)), [
+          [colors[1], colors[0]],
+          [colors[3], colors[2]],
+          [colors[5], colors[4]],
+        ]);
+      W = previousW;
+      H = previousH;
+      DPR = previousDPR;
+    })();
+
+    editUntil = now() - 1;
+    renderChrome();
+    check('expired editing controls stay hidden', hideButton.hidden, true);
 
     // ---------------------------------------------------------
     // The wall's geometry, and how far it scrolls
@@ -949,7 +1143,7 @@
     // is its own canvas, so its own context is the one to watch.
     (function () {
       reset(20, 10);
-      hold(ids(20));
+      holdFrames(ids(20));
       zoom = 1;
       bake();
       var sg = sheet.getContext('2d');
@@ -1169,13 +1363,18 @@
     zooming = null;
     zoom = 1;
 
-    // The hide mark belongs to one photo, so it goes away with the glass.
+    // The editing controls belong to one photo, so they go away with the glass.
     renderChrome();
-    check('the hide mark goes with the wall', hideButton.hidden, true);
+    check('the editing controls go with the wall', hideButton.hidden, true);
     check('and nothing is hideable from the wall', settled(), false);
     zoom = 0;
+    setEditing(true);
     renderChrome();
-    check('and comes back with the photo', hideButton.hidden, false);
+    check('editing brings the hide button back with the photo', hideButton.hidden, false);
+    check('and brings the rotate button back too', rotateButton.hidden, false);
+    setEditing(false);
+    renderChrome();
+    check('closing editing makes the photo chromeless again', hideButton.hidden, true);
 
     // ---------------------------------------------------------
     // A wall left alone

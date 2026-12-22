@@ -7,7 +7,7 @@ use std::{
 };
 
 /// Extensions the decoder handles; anything else in the tree is skipped.
-const EXTENSIONS: [&str; 5] = ["jpg", "jpeg", "png", "webp", "gif"];
+const EXTENSIONS: [&str; 4] = ["jpg", "jpeg", "png", "gif"];
 
 /// Depth cap for the walk. Symlinked folders can point anywhere, and one
 /// pointing at its own parent would otherwise recurse forever.
@@ -530,7 +530,7 @@ mod tests {
   #[test]
   fn only_photo_extensions_count() {
     assert!(is_photo(Path::new("a/b/c.JPG")));
-    assert!(is_photo(Path::new("c.webp")));
+    assert!(!is_photo(Path::new("c.webp")));
     assert!(!is_photo(Path::new("c.jpg.txt")));
     assert!(!is_photo(Path::new("noext")));
   }

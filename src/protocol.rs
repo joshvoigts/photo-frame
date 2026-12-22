@@ -1,10 +1,11 @@
 use serde::{Deserialize, Serialize};
 use tokio_tungstenite::tungstenite::{protocol::Message, Bytes};
 
-/// Bytes before a photo's own bytes: its id, little endian. Frames can
-/// arrive out of order — a hide lands while one is still being read — so
-/// the client reads the id off the front rather than assuming.
-pub const HEADER: usize = 4;
+/// Bytes before a photo's own bytes: its id and EXIF orientation, both
+/// little endian. The orientation lets the client render correctly even on
+/// a browser whose canvas ignores the tag. Frames can arrive out of order,
+/// so the client reads both values off the front rather than assuming.
+pub const HEADER: usize = 6;
 
 /// One photo in the welcome's listing: its number and its name.
 ///
@@ -94,6 +95,14 @@ pub enum ServerMsg {
   /// backlog into the thing filling in underneath you as you look at it.
   #[serde(rename = "thumb")]
   Thumb { id: u32 },
+  /// A persistent EXIF rotation completed. Every display must refresh this
+  /// photo's full-size bitmap and small copy.
+  #[serde(rename = "rotated")]
+  Rotated { id: u32, orientation: u16 },
+  /// A rotate request could not be completed. This goes only to the display
+  /// that asked; the final photo was not changed.
+  #[serde(rename = "rotate_error")]
+  RotateError { id: u32, message: String },
 }
 
 /// A message from a client.
@@ -109,6 +118,10 @@ pub enum ClientMsg {
   /// decides which file that is.
   #[serde(rename = "hide")]
   Hide { id: u32 },
+  /// Rotate the displayed photo 90 degrees clockwise by composing a new
+  /// EXIF orientation. Pixels are not decoded or re-encoded.
+  #[serde(rename = "rotate")]
+  Rotate { id: u32 },
   /// Find photos whose names or EXIF captions contain every word in
   /// `q`. The client supplies a generation to order concurrent requests.
   #[serde(rename = "search")]
@@ -137,10 +150,22 @@ pub fn thumb(id: u32) -> Message {
   encode(&ServerMsg::Thumb { id })
 }
 
-/// A photo's bytes with its id in front, ready to send as one frame.
-pub fn frame(id: u32, bytes: &[u8]) -> Message {
+/// Tell every display that a persistent rotation completed.
+pub fn rotated(id: u32, orientation: u16) -> Message {
+  encode(&ServerMsg::Rotated { id, orientation })
+}
+
+/// Tell the requesting display why a rotation was refused.
+pub fn rotate_error(id: u32, message: String) -> Message {
+  encode(&ServerMsg::RotateError { id, message })
+}
+
+/// A photo's bytes with its id and EXIF orientation in front, ready to send
+/// as one frame.
+pub fn frame(id: u32, orientation: u16, bytes: &[u8]) -> Message {
   let mut payload = Vec::with_capacity(HEADER + bytes.len());
   payload.extend_from_slice(&id.to_le_bytes());
+  payload.extend_from_slice(&orientation.to_le_bytes());
   payload.extend_from_slice(bytes);
   Message::binary(Bytes::from(payload))
 }
@@ -166,6 +191,14 @@ mod tests {
     assert_eq!(
       parse_client_msg("{\"type\":\"hide\",\"id\":2}"),
       Some(ClientMsg::Hide { id: 2 })
+    );
+  }
+
+  #[test]
+  fn parses_a_rotate() {
+    assert_eq!(
+      parse_client_msg("{\"type\":\"rotate\",\"id\":2}"),
+      Some(ClientMsg::Rotate { id: 2 })
     );
   }
 
@@ -252,10 +285,22 @@ mod tests {
   }
 
   #[test]
-  fn a_frame_puts_its_id_in_front() {
-    let msg = frame(300, &[1, 2, 3]);
+  fn a_frame_puts_its_id_and_orientation_in_front() {
+    let msg = frame(300, 6, &[1, 2, 3]);
     let bytes = msg.into_data();
-    assert_eq!(&bytes[..HEADER], &[0x2c, 0x01, 0x00, 0x00]);
+    assert_eq!(
+      &bytes[..HEADER],
+      &[0x2c, 0x01, 0x00, 0x00, 0x06, 0x00]
+    );
     assert_eq!(&bytes[HEADER..], &[1, 2, 3]);
+  }
+
+  #[test]
+  fn a_rotation_names_the_new_orientation() {
+    let msg = rotated(3, 8);
+    let text = msg.to_text().unwrap().to_string();
+    assert!(text.contains("\"type\":\"rotated\""));
+    assert!(text.contains("\"id\":3"));
+    assert!(text.contains("\"orientation\":8"));
   }
 }

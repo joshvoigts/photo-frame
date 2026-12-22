@@ -32,6 +32,10 @@ const noop = () => {};
 function context2d() {
   return {
     setTransform: noop,
+    save: noop,
+    restore: noop,
+    translate: noop,
+    rotate: noop,
     fillRect: noop,
     clearRect: noop,
     drawImage: noop,
@@ -76,14 +80,15 @@ function documentStub() {
       return null;
     },
   };
-  // The three elements `viewer.js` reaches for by name at load, and the two
-  // every page writes its report into. Same objects under a name and under a
+  // The elements `viewer.js` reaches for by name at load, and the two every
+  // page writes its report into. Same objects under a name and under a
   // selector, so a page that asks for `#photo` gets the canvas rather than a
   // div created by an earlier `getElementById`.
   const seed = {
     photo: element('canvas'),
     info: element('div'),
     hide: element('button'),
+    rotate: element('button'),
     search: element('input'),
     'sort-select': element('select'),
     'wall-controls': element('div'),

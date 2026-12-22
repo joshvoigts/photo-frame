@@ -1,16 +1,19 @@
+use crate::exif;
+use crate::exif_write;
 use crate::gallery::Gallery;
+use crate::library;
 use crate::protocol::{self, parse_client_msg, ClientMsg};
-use crate::thumb::Demand;
+use crate::thumb::{self, Demand};
 use futures_channel::mpsc::{unbounded, UnboundedSender};
 use futures_util::{future, pin_mut, StreamExt};
 use std::{
   io::{self, ErrorKind},
   path::{Path, PathBuf},
-  sync::Arc,
+  sync::{Arc, LazyLock},
 };
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::{watch, Mutex, Semaphore};
+use tokio::sync::{watch, Mutex, MutexGuard, RwLock, Semaphore};
 use tokio::{fs, task};
 use tokio_tungstenite::tungstenite::{
   handshake::derive_accept_key,
@@ -46,6 +49,17 @@ use tokio_tungstenite::WebSocketStream;
 /// that is milliseconds, and a hide a moment late is cheaper than the
 /// memory the other shape gives away.
 const IN_FLIGHT: usize = 7;
+
+/// Hide and rotate are edits to the keeper or its small copy. Serialize them
+/// with one another so a rotation cannot race a hide.
+static EDIT_LOCK: LazyLock<Mutex<()>> =
+  LazyLock::new(|| Mutex::new(()));
+
+/// Photo reads take a read guard; replacing a keeper takes the write guard.
+/// The guard lives in the blocking read/write task, so independent reads can
+/// still proceed concurrently without observing a half-replaced file.
+static PHOTO_LOCK: LazyLock<RwLock<()>> =
+  LazyLock::new(|| RwLock::new(()));
 
 /// What is in the repo is what lands on the glass after a reload, which is
 /// the whole development model of a page with no build step — so no page,
@@ -99,6 +113,7 @@ pub async fn handle_connection(
         &head[..],
         &peer,
         gallery,
+        thumbs,
         demand,
         search_permits,
       )
@@ -167,6 +182,7 @@ async fn handle_ws(
   head: &[u8],
   peer: &str,
   gallery: Arc<Mutex<Gallery>>,
+  thumbs: Option<PathBuf>,
   demand: Arc<Demand>,
   search_permits: Arc<Semaphore>,
 ) -> io::Result<()> {
@@ -190,7 +206,7 @@ async fn handle_ws(
   let ws =
     WebSocketStream::from_raw_socket(stream, Role::Server, None)
       .await;
-  client_loop(ws, gallery, demand, search_permits).await;
+  client_loop(ws, gallery, thumbs, demand, search_permits).await;
   println!("{peer} websocket closed");
   Ok(())
 }
@@ -326,6 +342,7 @@ fn spawn_search_worker(
 async fn client_loop(
   ws: WebSocketStream<TcpStream>,
   gallery: Arc<Mutex<Gallery>>,
+  thumbs: Option<PathBuf>,
   demand: Arc<Demand>,
   search_permits: Arc<Semaphore>,
 ) {
@@ -364,12 +381,29 @@ async fn client_loop(
           want(&tx, &gallery, &permits, id).await;
         }
         Some(ClientMsg::Hide { id }) => {
+          let _edit_guard = EDIT_LOCK.lock().await;
+          let _photo_guard = PHOTO_LOCK.write().await;
           let mut gallery = gallery.lock().await;
           gallery.hide(id);
           // Keep the name-based thumbnail gate in step with the gallery. Doing
           // this under the same lock preserves hide order across connections.
           let listing = gallery.listing();
           demand.reload(&listing);
+        }
+        Some(ClientMsg::Rotate { id }) => {
+          // Take the edit lock before detaching so rotate/hide ordering stays
+          // the order the client sent them in. The task owns the guard and can
+          // finish after this display disconnects; a later rotate waits here
+          // rather than building an unbounded queue of detached tasks.
+          let edit_guard = EDIT_LOCK.lock().await;
+          let tx = tx.clone();
+          let gallery = gallery.clone();
+          let thumbs = thumbs.clone();
+          let demand = demand.clone();
+          drop(task::spawn(async move {
+            rotate(edit_guard, &tx, &gallery, &thumbs, &demand, id)
+              .await;
+          }));
         }
         Some(ClientMsg::Search { q, generation }) => {
           let _ =
@@ -386,38 +420,162 @@ async fn client_loop(
   future::select(inbound, outbound).await;
 }
 
-/// Sends one photo: its bytes as one frame, with its id in front.
+/// Persist one clockwise EXIF rotation and refresh every display.
+///
+/// This runs in its own task, not in the requesting socket's read loop. The
+/// edit lock covers the whole operation, including thumbnail generation, so
+/// another rotate or hide cannot change the keeper underneath it. The thumbnail
+/// write lock covers invalidation, keeper replacement and regeneration; the
+/// photo write lock is dropped after replacement so new photo reads can start.
+async fn rotate(
+  _edit_guard: MutexGuard<'static, ()>,
+  tx: &UnboundedSender<Message>,
+  gallery: &Arc<Mutex<Gallery>>,
+  thumbs: &Option<PathBuf>,
+  demand: &Arc<Demand>,
+  id: u32,
+) {
+  let paths = {
+    let gallery = gallery.lock().await;
+    match (gallery.photo(id), gallery.name(id)) {
+      (Some(path), Some(name)) => Some((path, name)),
+      _ => None,
+    }
+  };
+  let Some((path, name)) = paths else {
+    let _ = tx.unbounded_send(protocol::rotate_error(
+      id,
+      "photo is no longer in the library".into(),
+    ));
+    return;
+  };
+
+  let write_guard = PHOTO_LOCK.write().await;
+  let rotating_path = path.clone();
+  let thumb_name = library::thumb_name(&name);
+  let result = if let Some(dir) = thumbs {
+    let job = thumb::Job {
+      id,
+      keeper: path.clone(),
+      thumb: dir.join(&thumb_name),
+    };
+    // The serving route also accepts the keeper's original spelling. Remove
+    // that alternate copy too, or it can continue winning over the new `.jpg`.
+    let alternate = (name != thumb_name).then(|| dir.join(&name));
+    task::spawn_blocking(move || {
+      let photo_guard = write_guard;
+      thumb::edit_and_remake(
+        Some(&job),
+        alternate.as_deref(),
+        move || {
+          let orientation = exif_write::rotate_file(&rotating_path)?;
+          drop(photo_guard);
+          Ok(orientation)
+        },
+      )
+    })
+    .await
+  } else {
+    task::spawn_blocking(move || {
+      let photo_guard = write_guard;
+      thumb::edit_and_remake(None, None, move || {
+        let orientation = exif_write::rotate_file(&rotating_path)?;
+        drop(photo_guard);
+        Ok(orientation)
+      })
+    })
+    .await
+  };
+
+  let edited = match result {
+    Ok(Ok(edited)) => edited,
+    Ok(Err(message)) => {
+      if thumbs.is_some() {
+        demand.wake();
+      }
+      let _ = tx.unbounded_send(protocol::rotate_error(id, message));
+      return;
+    }
+    Err(err) => {
+      if thumbs.is_some() {
+        demand.wake();
+      }
+      let _ = tx.unbounded_send(protocol::rotate_error(
+        id,
+        format!("rotation task failed: {err}"),
+      ));
+      return;
+    }
+  };
+
+  let regenerated = match edited.thumbnail {
+    Ok(()) => thumbs.is_some(),
+    Err(err) => {
+      // The keeper edit succeeded, but its old copies were already removed.
+      // Wake the worker to rediscover the missing copy from the filesystem.
+      if thumbs.is_some() {
+        demand.wake();
+      }
+      eprintln!("could not regenerate small copy for {id}: {err}");
+      false
+    }
+  };
+
+  // Publish only after the thumbnail is new or every old spelling is gone.
+  let mut gallery = gallery.lock().await;
+  gallery.rotated(id, edited.orientation);
+  if regenerated {
+    gallery.small_copy(id);
+  }
+}
+
+/// Sends one photo: its bytes as one frame, with its id and orientation in front.
 ///
 /// The name is not sent alongside it. Every name went out in the welcome's
-/// listing, so the picture is the only thing left worth a round trip, and
-/// the two can no longer arrive in the wrong order because only one of them
-/// arrives at all.
+/// listing, so the picture and its orientation are the only things left worth
+/// a round trip, and they arrive together in one frame.
 ///
 /// Reading happens on a blocking thread, because a photo on a spinning
-/// disk or an SD card is not something to do inside the async loop. The
-/// id is carried through untouched, so a hide that lands while the
-/// read is in flight simply means the client drops a frame it no longer
-/// wants.
+/// disk or an SD card is not something to do inside the async loop. The id
+/// and real EXIF orientation are carried in the frame header; oriented bytes
+/// are neutralized in memory for the wire copy. A hide or rotation landing
+/// while a read is in flight is handled by the client's revision guard.
 async fn want(
   tx: &UnboundedSender<Message>,
   gallery: &Arc<Mutex<Gallery>>,
   permits: &Arc<Semaphore>,
   id: u32,
 ) {
-  let Some(path) = gallery.lock().await.photo(id) else {
+  // The bound is `IN_FLIGHT`'s to explain; here it means this loop stops
+  // reading until one read is finished. Wait for the permit before taking
+  // the read guard so queued requests do not block a rotation needlessly.
+  let Ok(permit) = permits.clone().acquire_owned().await else {
     return;
   };
-  // The bound is `IN_FLIGHT`'s to explain; here it means this loop stops
-  // reading until one read is finished.
-  let Ok(permit) = permits.clone().acquire_owned().await else {
+  let read_guard = PHOTO_LOCK.read().await;
+  let Some(path) = gallery.lock().await.photo(id) else {
     return;
   };
   let tx = tx.clone();
   task::spawn_blocking(move || {
+    let _guard = read_guard;
     let _permit = permit;
     match std::fs::read(&path) {
-      Ok(bytes) => {
-        let _ = tx.unbounded_send(protocol::frame(id, &bytes));
+      Ok(mut bytes) => {
+        let orientation = exif::orientation(&bytes);
+        if orientation != 1 {
+          if let Err(err) = exif_write::neutralize(&mut bytes) {
+            eprintln!(
+              "could not neutralize orientation for {}: {err}",
+              path.display()
+            );
+            return;
+          }
+        }
+        // The header carries the real orientation; the bytes carry 1 so a
+        // browser cannot apply the transform before the client does.
+        let _ =
+          tx.unbounded_send(protocol::frame(id, orientation, &bytes));
       }
       // Missing between the lookup and the read, which is what a hide
       // landing mid-swipe looks like from here: the display asked for a
@@ -638,7 +796,6 @@ fn image_type(path: &Path) -> &'static str {
     .to_ascii_lowercase();
   match ext.as_str() {
     "png" => "image/png",
-    "webp" => "image/webp",
     "gif" => "image/gif",
     // `jpg` and `jpeg`, the only two left standing.
     _ => "image/jpeg",
@@ -1099,7 +1256,6 @@ mod tests {
     assert_eq!(image_type(Path::new("a.jpg")), "image/jpeg");
     assert_eq!(image_type(Path::new("a.JPEG")), "image/jpeg");
     assert_eq!(image_type(Path::new("trip/a.png")), "image/png");
-    assert_eq!(image_type(Path::new("a.webp")), "image/webp");
     assert_eq!(image_type(Path::new("a.gif")), "image/gif");
   }
 
