@@ -286,14 +286,14 @@ var names = {};
 // with it: both are a few strings per photo, and both are only ever read for
 // the photo on the glass.
 var metas = new Map();
-// Ids asked for and not yet answered. An entry is dropped when the photo
-// arrives, so this stays small; one that will not decode is left here
-// instead, which is what stops a broken file being read off the disk again
-// on every tick.
+// id -> true while a want or decode is in flight, or 'failed' after an
+// unreadable decode. Automatic prefetch leaves failed ids alone; an explicit
+// tile open can retry them. An entry is dropped when the photo arrives, so
+// this stays small.
 var asked = {};
 // When the photo on screen went missing, 0 while it is there.
 var waitingSince = 0;
-var shown = -1; // id painted right now
+var shown = -1; // id of the last full-size photo painted
 // A finger on the glass pulling the photo sideways, and the travel the
 // glass is heading into once that finger lifts. Both are null whenever
 // the slideshow is simply showing a photo, which is most of the time.
@@ -310,6 +310,9 @@ var zoom = 0;
 var pinch = null;
 // The wall travelling the rest of the way with no finger on it.
 var zooming = null;
+// A tile choice whose full-size bitmap has not arrived yet. The wall stays
+// settled while this is non-null; the arrival closes over the full image.
+var pendingOpen = null;
 // The wall baked into one canvas the size of the glass, and whether what is
 // in it is still true. Baked rather than drawn per frame for the reason
 // `scaleFor` exists: see `bake`.
@@ -535,6 +538,12 @@ function onSortChange() {
   if (!sortBox) return;
   var next = SORTS.indexOf(sortBox.value);
   if (next < 0) {
+    sortBox.value = SORTS[sort];
+    return;
+  }
+  // Some browsers emit both `input` and `change` for one selection. Do not
+  // tear down a new tile gesture for the second, redundant notification.
+  if (next === sort) {
     sortBox.value = SORTS[sort];
     return;
   }
@@ -1154,6 +1163,7 @@ function land() {
   var dir = slide.dir;
   slide = null;
   if (dir === 0) return;
+  pendingOpen = null;
   // Touch paging lands here rather than going through advance(). Do not leave
   // the old photo's editing buttons sitting over the new one.
   setEditing(false);
@@ -1208,6 +1218,7 @@ function step() {
 // way as one that watched the clock, and an hour of slides is never
 // animated.
 function advance(delta) {
+  pendingOpen = null;
   if (delta !== 0) setEditing(false);
   view.index = neighbour(view.index, delta);
   prefetch();
@@ -1312,6 +1323,7 @@ function zoomTo(to, from) {
 // ease in — the gesture is only one of the drivers of `zoom`.
 function openWall() {
   if (count() === 0) return;
+  pendingOpen = null;
   setInfo(false);
   setEditing(false);
   // The wall opens on the photo the glass was showing, wherever in the
@@ -1344,6 +1356,7 @@ function closeWall() {
 // reason to want.
 function dropGestures() {
   editUntil = 0;
+  pendingOpen = null;
   drag = null;
   slide = null;
   pinch = null;
@@ -1476,6 +1489,10 @@ function scrollNow() {
 // courtesy a finger landing mid-travel pays a photo: pick it up where it is,
 // not where it was heading.
 function catchScroll() {
+  // Scrolling, sorting, searching, or closing the wall cancels a deferred
+  // tile opening. A later full-image arrival must not close the wall under
+  // the person's new gesture.
+  pendingOpen = null;
   if (tap) {
     if (tap.drag) wallScroll = tap.scroll;
     tap = null;
@@ -1638,7 +1655,7 @@ function askThumb(id) {
 // Photograph names and the active sort are deliberately not in here: the wall
 // is photographs, and the HTML controls above the strip carry the widgets.
 // A photo whose small copy has not arrived is black until the next bake.
-function bake() {
+function bake(fullId) {
   sheetCells = cells();
   if (!sheet) sheet = document.createElement('canvas');
   // Only resized when it has actually changed. Setting a canvas's size
@@ -1657,13 +1674,15 @@ function bake() {
   sg.fillRect(0, 0, W, H);
   for (var i = 0; i < sheetCells.length; i++) {
     var cell = sheetCells[i];
-    // The small copy if there is one and the held photo otherwise. Either way
-    // a tile is a decoded bitmap laid into a box, and a bake is the one moment
-    // the frame is willing to pay for it. Asking only when there is nothing to
-    // draw keeps the wire quiet: the rows that are already in hand cost
-    // nothing extra, and a wall scrolled into the part of the library nobody
-    // has looked at fetches the copies it can see and no more.
-    var frame = thumbs.get(cell.id) || cache.get(cell.id);
+    // The small copy if there is one and the held photo otherwise. `fullId`
+    // is the one tile allowed to prefer its full-size bitmap for a handoff.
+    // Either way a tile is a decoded bitmap laid into a box, and a bake is
+    // the one moment the frame is willing to pay for it. Asking only when
+    // there is nothing to draw keeps the wire quiet: the rows already in
+    // hand cost nothing extra, and a wall scrolled into the part of the
+    // library nobody has looked at fetches the copies it can see and no more.
+    var frame = (cell.id === fullId ? cache.get(cell.id) : null) ||
+      thumbs.get(cell.id) || cache.get(cell.id);
     // A photo whose copy has not arrived gets nothing at all: no card, no
     // name, the black the rest of the glass is already. The wall is
     // photographs on a black background, and the ones that are not there yet
@@ -1710,10 +1729,11 @@ function drawWall(z) {
   drawZoom(shown, z);
 }
 
-// The photo the pinch grew out of, riding between its cell and the whole
-// glass. It uses the same fit maths as `drawSlide` and as the tile in the
-// sheet, so at `zoom === 1` it lands exactly over the cell the sheet drew
-// for it and the handover between the two is invisible.
+// The photo riding between its cell and the whole glass. It uses the same
+// fit maths as `drawSlide` and as the tile in the sheet, so at `zoom === 1`
+// it lands exactly over the cell the sheet drew for it and the handover
+// between the two is invisible. Tile openings wait for the full-size bitmap;
+// thumbnails never ride over the glass.
 function drawZoom(id, z) {
   var frame = cache.get(id);
   if (!frame) return;
@@ -1752,29 +1772,48 @@ function invalidateSheet() {
   sheetDirty = true;
 }
 
-// A tap chose a cell. Opening it is a page plus a hold, exactly as a swipe
-// would have done it, and the wall closes back over it on the same ease a
-// spread would have used.
-//
-// A tile can be opened whether or not its photo is in hand. The wall used to
-// refuse a tile with nothing behind it, which was right when the wall was a
-// picture of what this display happened to be holding and a black tile meant
-// the bytes were already on their way. It is wrong now: the wall is the
-// library, and most of the library is not held. So the tap asks, closes the
-// wall and lets `reveal` put the photograph on the glass the moment it
-// arrives — which is the same thing that already happens when the slideshow
-// advances on to a photo that has not turned up yet.
+// A tap chose a cell. A cached full-size photo closes immediately. Otherwise
+// pendingOpen holds the choice while the wall remains settled; the arrival
+// path calls finishPendingOpen and only then starts the full-size animation.
+// The wall is still the library while it waits, so a slow photo does not turn
+// a tile into a black placeholder or animate a thumbnail.
+function closeOverCell() {
+  // Rebake even when clean: the normal wall prefers thumbnails, but this
+  // handoff must put the selected full-size bitmap under the animation.
+  bake(current());
+  pendingOpen = null;
+  closeWall();
+}
+
+function finishPendingOpen(id) {
+  if (pendingOpen !== id || current() !== id || !cache.has(id)) return;
+  closeOverCell();
+}
+
 function openCell(id) {
   var to = place[id];
   if (to === undefined) return;
-  if (to !== view.index) {
+  var changed = to !== view.index;
+  if (changed) {
     view.index = to;
     invalidateSheet();
-    // Ask now rather than at the next tick: the tile that is about to fill
-    // the glass is the one photo that should already have been on the wire.
-    prefetch();
   }
-  closeWall();
+  // Ask the chosen photo now, including an explicit retry after a failed
+  // decode. Changing the index also refreshes the slideshow's neighbourhood;
+  // otherwise opening one tile does not fetch a whole window.
+  pendingOpen = id;
+  askFor(id, true);
+  if (changed) prefetch();
+  if (cache.has(id)) {
+    closeOverCell();
+    return;
+  }
+  // Keep the wall alive while the request is in flight. Any subsequent scroll,
+  // sort, page, pinch, or close cancels this pending choice in catchScroll().
+  touchedAt = now();
+  hold();
+  if (waitingSince === 0) waitingSince = now();
+  requestPaint();
 }
 
 // Where a point on the glass lands in the order, or -1 for the gutters
@@ -1796,14 +1835,36 @@ function placeAt(x, y) {
   return i < wallCount() ? i : -1;
 }
 
+// The photo under a point, or -1 for a gutter, the controls strip, or the
+// end of the wall. Taps and mouse prefetch use the same hit test.
+function photoAt(x, y) {
+  if (y >= wallBox()) return -1;
+  var i = placeAt(x, y);
+  if (i < 0) return -1;
+  var list = wallOrder();
+  return i < list.length ? list[i] : -1;
+}
+
 // What a tap landed on. The bottom strip belongs to the HTML controls, not
 // to the canvas; a tap there is deliberately not a sort gesture.
 function chooseAt(x, y) {
-  if (y >= wallBox()) return;
-  var i = placeAt(x, y);
-  if (i < 0) return;
-  var list = wallOrder();
-  if (i < list.length) openCell(list[i]);
+  var id = photoAt(x, y);
+  if (id !== -1) openCell(id);
+}
+
+// A primary mouse press is explicit intent to open a tile. Warm that tile,
+// but leave the actual choice to `click`, so pressing does not itself select
+// a photo.
+function prefetchMouseDown(event) {
+  if (event.button !== 0 || !atWall()) return;
+  var id = photoAt(event.clientX, event.clientY);
+  if (id !== -1) askFor(id);
+}
+
+// Touch devices never take this path.
+function onMouseDown(event) {
+  if (window.ontouchstart !== undefined || navigator.maxTouchPoints > 0) return;
+  prefetchMouseDown(event);
 }
 
 // ---------------------------------------------------------------
@@ -1891,7 +1952,7 @@ function endScroll() {
     // something rather than swiping at the wall — and only from a wall that
     // has stopped opening or closing, which is the only wall whose cells mean
     // what they look like.
-    if (!pinch && !zooming && now() - chose.at <= TAP_MS) {
+    if (atWall() && now() - chose.at <= TAP_MS) {
       chooseAt(chose.x, chose.y);
     }
     return;
@@ -1947,8 +2008,13 @@ function prefetch() {
 // One photo onto the wire, unless it is already held or already asked
 // for. Asking twice for the same id is free, which is why `prefetch` can
 // name the photo on the glass and then walk the whole window over it.
-function askFor(id) {
-  if (id === undefined || cache.has(id) || asked[id]) return;
+// `retry` is for an explicit tile open: automatic prefetch leaves a failed
+// decode alone, while a person asking again gets a fresh want.
+function askFor(id, retry) {
+  if (id === undefined || cache.has(id)) return;
+  if (asked[id] === 'failed') {
+    if (!retry) return;
+  } else if (asked[id]) return;
   // Only marked once it is actually on the wire: a want that never
   // left would otherwise sit in `asked` until the socket came back.
   if (send({ type: 'want', id: id })) asked[id] = true;
@@ -1999,6 +2065,8 @@ function onFrame(buffer) {
   // keep — and unlike a position, an id cannot have quietly moved onto a
   // different photo in the meantime, which is the whole reason the frame can
   // afford to keep what it holds.
+  // A failed decode stays latched until an explicit retry sends a new want.
+  if (asked[id] === 'failed') return;
   if (!asked[id]) {
     delete asked[id];
     return;
@@ -2010,8 +2078,18 @@ function onFrame(buffer) {
   var revision = revisionOf(id);
   var bytes = new Uint8Array(buffer.slice(HEADER));
   decodePhoto(bytes, mime(bytes), function (photo) {
-    if (!photo || revision !== revisionOf(id)) {
-      if (photo && photo.close) photo.close();
+    if (!photo) {
+      // A stale failure belongs to an older revision and must not cancel its
+      // replacement request. Otherwise latch the failure so automatic
+      // prefetch does not read a broken file again on every tick; an explicit
+      // tile open can retry it.
+      if (revision !== revisionOf(id)) return;
+      asked[id] = 'failed';
+      if (pendingOpen === id) closeWall();
+      return;
+    }
+    if (revision !== revisionOf(id)) {
+      if (photo.close) photo.close();
       return;
     }
     // Keep the expected orientation as a tombstone. A delayed frame from
@@ -2023,6 +2101,7 @@ function onFrame(buffer) {
     readMeta(id, bytes, orientation);
     cache.set(id, scaleFor(photo, orientation));
     trim();
+    finishPendingOpen(id);
     // Paint when the photo that just landed is the one on the glass, or
     // the one coming into the gap — which is the same test, since the
     // gap only exists in the direction the glass is being pulled — or
@@ -2758,7 +2837,11 @@ if (searchBox) {
   searchBox.addEventListener('search', onSearchInput, false);
   searchBox.addEventListener('keydown', onSearchKeyDown, false);
 }
-if (sortBox) sortBox.addEventListener('change', onSortChange, false);
+// Touch browsers can emit `input` for a select before its `change` event.
+if (sortBox) {
+  sortBox.addEventListener('input', onSortChange, false);
+  sortBox.addEventListener('change', onSortChange, false);
+}
 // A wall display wakes up mid-slide: repaint whatever we already hold
 // instead of waiting for the next photo.
 document.addEventListener('visibilitychange', function () {
@@ -2775,6 +2858,9 @@ canvas.addEventListener('touchcancel', onTouchCancel, false);
 canvas.addEventListener('click', onClick, false);
 // And the wall's way round without a second finger either.
 canvas.addEventListener('wheel', onWheel, false);
+// A primary mouse press can warm the tile that a release will open. Touch
+// and scrolling never use this path; see onMouseDown.
+canvas.addEventListener('mousedown', onMouseDown, false);
 
 resize();
 connect();

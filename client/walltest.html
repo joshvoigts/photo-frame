@@ -201,6 +201,7 @@
       slide = null;
       pinch = null;
       zooming = null;
+      pendingOpen = null;
       zoom = 0;
       tap = null;
       wallGlide = null;
@@ -871,6 +872,15 @@
     check('a swipe landing moves the glass', view.index, 11);
     check('and does not repaint the wall', sheetDirty, false);
 
+    reset(20, 10);
+    pendingOpen = 11;
+    slide = { dir: 0, from: -100, to: -100, at: now(), ms: 1 };
+    land();
+    check('a spring-back does not cancel a tile choice', pendingOpen, 11);
+    slide = { dir: 1, from: -100, to: -100, at: now(), ms: 1 };
+    land();
+    check('a real page does cancel a tile choice', pendingOpen, null);
+
     // The full-size bitmaps are kept for the slides either side of the glass
     // and nothing else, but the small copies are kept for whatever the wall is
     // looking at — and a wall scrolled deep into the library is looking at
@@ -1105,6 +1115,8 @@
           }
           view.index = 0;
           zooming = null;
+          // This arithmetic test uses the cached path, which closes at once.
+          holdFrames([cell.id]);
           chooseAt(cell.x + cell.w / 2, cell.y + cell.h / 2);
           if (view.index !== cell.i) {
             bad.push('scroll ' + stops[s] + ' cell ' + cell.i +
@@ -1135,8 +1147,230 @@
     }
     check('and it is a photo nobody has asked for', cache.has(deep.id), false);
     chooseAt(deep.x + deep.w / 2, deep.y + deep.h / 2);
-    check('a tile with only a thumbnail opens', view.index, deep.i);
-    check('and the wall closes over it', zooming.to, 0);
+    check('a tile with only a thumbnail selects its photo', view.index, deep.i);
+    check('and waits for the full-size bitmap', pendingOpen, deep.id);
+    check('and does not close the wall yet', zooming, null);
+    onWheel({ deltaY: 90, preventDefault: function () {} });
+    check('scrolling cancels the deferred opening', pendingOpen, null);
+    cache.set(deep.id, frame(400, 300));
+    reveal();
+    finishPendingOpen(deep.id);
+    check('a late arrival does not close the cancelled wall', zooming, null);
+
+    // Closing over a tile must wait for its full-size bitmap, then animate
+    // that bitmap rather than the last full-size photo or a thumbnail. The
+    // first photo is scrolled off the baked wall in this slow-arrival case.
+    reset(200, 0);
+    holdFrames([0]);
+    shown = 0;
+    zoom = 1;
+    wallScroll = wallMax();
+    bake();
+    var closingTile = null;
+    for (var ct = 0; ct < sheetCells.length; ct++) {
+      var candidate = sheetCells[ct];
+      if (candidate.id !== 0 && candidate.y >= 0 &&
+          candidate.y + candidate.h <= wallBox()) {
+        closingTile = candidate;
+        break;
+      }
+    }
+    check('an off-screen first photo has a different closing tile', closingTile !== null, true);
+    var closingThumb = frame(20, 20);
+    thumbs.set(closingTile.id, closingThumb);
+    chooseAt(closingTile.x + closingTile.w / 2, closingTile.y + closingTile.h / 2);
+    check('the chosen tile is pending', pendingOpen, closingTile.id);
+    check('the wall stays settled while it loads', zooming, null);
+    check('the previous full-size photo remains shown', shown, 0);
+    var drawnFrames = [];
+    var realDrawImage = g.drawImage;
+    g.drawImage = function (photo) { drawnFrames.push(photo); };
+    drawWall(0.5);
+    g.drawImage = realDrawImage;
+    check('the pending wall never draws the thumbnail',
+      drawnFrames.indexOf(closingThumb), -1);
+
+    var sheetContext = sheet.getContext('2d');
+    var realSheetDraw = sheetContext.drawImage;
+    var sheetFrames = [];
+    sheetContext.drawImage = function (photo) { sheetFrames.push(photo); };
+    var oldDecode = decodePhoto;
+    decodePhoto = function (bytes, type, callback) {
+      callback(frame(400, 300));
+    };
+    asked[closingTile.id] = true;
+    var arrival = new ArrayBuffer(HEADER + 1);
+    var arrivalHead = new DataView(arrival);
+    arrivalHead.setUint32(0, closingTile.id, true);
+    arrivalHead.setUint16(4, 1, true);
+    onFrame(arrival);
+    sheetContext.drawImage = realSheetDraw;
+    decodePhoto = oldDecode;
+    reveal();
+    var full = cache.get(closingTile.id);
+    check('the handoff bake does not draw the selected thumbnail',
+      sheetFrames.indexOf(closingThumb), -1);
+    check('the handoff bake draws the selected full image',
+      sheetFrames.indexOf(full) >= 0, true);
+    check('the full-size arrival closes over the tile', zooming.to, 0);
+    check('the pending choice is cleared', pendingOpen, null);
+    drawnFrames = [];
+    g.drawImage = function (photo) { drawnFrames.push(photo); };
+    drawWall(0.5);
+    g.drawImage = realDrawImage;
+    check('the expansion uses the full-size bitmap',
+      drawnFrames[drawnFrames.length - 1], full);
+    var finalFrames = [];
+    g.drawImage = function (photo) { finalFrames.push(photo); };
+    zoom = 0;
+    zooming = null;
+    paint();
+    g.drawImage = realDrawImage;
+    check('the settled view also uses the full-size bitmap',
+      finalFrames[finalFrames.length - 1], full);
+
+    // A primary mouse press is explicit intent to open a tile. It warms one
+    // full image without choosing the tile; the later click still does that.
+    glass(1024, 768);
+    reset(20, 0);
+    zoom = 1;
+    bake();
+    var pressCell = sheetCells[1];
+    var movingCell = sheetCells[2];
+    var previousSocket = socket;
+    var pressSent = [];
+    socket = {
+      readyState: WebSocket.OPEN,
+      send: function (text) { pressSent.push(JSON.parse(text)); },
+    };
+    prefetchMouseDown({
+      clientX: pressCell.x + pressCell.w / 2,
+      clientY: pressCell.y + pressCell.h / 2,
+      button: 0,
+    });
+    check('primary mouse press asks for a full image', pressSent.length, 1);
+    check('press asks for the tile under the pointer', pressSent[0].id, pressCell.id);
+    check('press does not choose the tile', view.index, 0);
+    check('press does not close the wall', zooming, null);
+    pressSent = [];
+    prefetchMouseDown({
+      clientX: pressCell.x + pressCell.w / 2,
+      clientY: pressCell.y + pressCell.h / 2,
+      button: 2,
+    });
+    check('non-primary mouse press does not prefetch', pressSent.length, 0);
+    wallGlide = { from: 0, to: wallMax(), at: now(), ms: 1000 };
+    prefetchMouseDown({
+      clientX: movingCell.x + movingCell.w / 2,
+      clientY: movingCell.y + movingCell.h / 2,
+      button: 0,
+    });
+    wallGlide = null;
+    check('a moving wall does not prefetch', pressSent.length, 0);
+    holdFrames([pressCell.id]);
+    chooseAt(
+      pressCell.x + pressCell.w / 2,
+      pressCell.y + pressCell.h / 2
+    );
+    check('the click hit test opens the pressed tile', view.index, pressCell.i);
+    check('and closes over the full image', zooming.to, 0);
+    socket = previousSocket;
+
+    // A failed decode is latched against automatic prefetch, but an explicit
+    // tile open is a fresh request and can recover when the file is readable.
+    (function () {
+      glass(1024, 768);
+      reset(20, 0);
+      zoom = 1;
+      bake();
+      var cell = sheetCells[1];
+      var previousSocket = socket;
+      var oldDecode = decodePhoto;
+      var sent = [];
+      socket = {
+        readyState: WebSocket.OPEN,
+        send: function (text) { sent.push(JSON.parse(text)); },
+      };
+      decodePhoto = function (bytes, type, callback) { callback(null); };
+      chooseAt(cell.x + cell.w / 2, cell.y + cell.h / 2);
+      var arrival = new ArrayBuffer(HEADER + 1);
+      var arrivalHead = new DataView(arrival);
+      arrivalHead.setUint32(0, cell.id, true);
+      arrivalHead.setUint16(4, 1, true);
+      onFrame(arrival);
+      check('an unreadable tile is latched as failed', asked[cell.id], 'failed');
+      check('a failed tile choice closes the wall', zooming.to, 0);
+
+      sent = [];
+      prefetch();
+      var automaticRetries = 0;
+      for (var i = 0; i < sent.length; i++) {
+        if (sent[i].type === 'want' && sent[i].id === cell.id) automaticRetries += 1;
+      }
+      check('automatic prefetch does not retry a failed decode', automaticRetries, 0);
+
+      // Return to a settled wall with the same photo still selected. The
+      // explicit choice must be allowed to retry even though ticks do not.
+      zoom = 1;
+      zooming = null;
+      decodePhoto = function (bytes, type, callback) {
+        callback(frame(400, 300));
+      };
+      sent = [];
+      chooseAt(cell.x + cell.w / 2, cell.y + cell.h / 2);
+      var explicitRetries = 0;
+      for (var j = 0; j < sent.length; j++) {
+        if (sent[j].type === 'want' && sent[j].id === cell.id) explicitRetries += 1;
+      }
+      check('an explicit tile open retries a failed decode', explicitRetries, 1);
+      check('the retry waits for its bitmap', pendingOpen, cell.id);
+      onFrame(arrival);
+      check('a successful retry clears the latch', asked[cell.id], undefined);
+      check('a successful retry closes over the photo', zooming.to, 0);
+      check('a successful retry caches the photo', cache.has(cell.id), true);
+      decodePhoto = oldDecode;
+      socket = previousSocket;
+    })();
+
+    // A touch that began while the wall was closing must not choose a cell
+    // after the wall has become the photo view again.
+    (function () {
+      glass(1024, 768);
+      reset(20, 0);
+      zoom = 1;
+      bake();
+      var cell = sheetCells[1];
+      zooming = { from: 1, to: 0, at: now(), ms: 1000 };
+      onTouchStart({ touches: [{ clientX: cell.x + cell.w / 2,
+        clientY: cell.y + cell.h / 2 }] });
+      check('a touch during closing starts a wall tap', tap !== null, true);
+      zooming.at = now() - 1001;
+      step();
+      check('the wall has finished closing', zoom, 0);
+      var oldIndex = view.index;
+      endScroll();
+      check('release after closing does not change the photo', view.index, oldIndex);
+      check('release after closing leaves no deferred choice', pendingOpen, null);
+    })();
+
+    // Opening the already-current cached tile needs no neighbourhood fetch.
+    (function () {
+      glass(1024, 768);
+      reset(20, 0);
+      holdFrames([0]);
+      zoom = 1;
+      bake();
+      var cell = sheetCells[0];
+      var previousSocket = socket;
+      var sent = [];
+      socket = {
+        readyState: WebSocket.OPEN,
+        send: function (text) { sent.push(JSON.parse(text)); },
+      };
+      chooseAt(cell.x + cell.w / 2, cell.y + cell.h / 2);
+      check('a cached current tile sends no neighbour wants', sent.length, 0);
+      socket = previousSocket;
+    })();
 
     // The padding between cells belongs to no photo.
     reset(200, 0);
@@ -1193,6 +1427,30 @@
     check('still on the same photo', current(), 10);
     chooseAt(W / 2, H - 2);
     check('the controls strip does not change the order', sort, 0);
+
+    // Select elements can emit `input` before `change` on touch browsers.
+    // Exercise the registered input handler, then make sure paging still uses
+    // the order that the wall just displayed.
+    reset(20, 10);
+    zoom = 1;
+    sortBox.value = 'oldest';
+    var inputEvent = document.createEvent('Event');
+    inputEvent.initEvent('input', false, false);
+    sortBox.dispatchEvent(inputEvent);
+    check('the select input changes the order', sort, 1);
+    var sortedTile = wallOrder()[5];
+    var sortedNext = at(neighbour(place[sortedTile], 1));
+    holdFrames([sortedTile]);
+    openCell(sortedTile);
+    zoom = 0;
+    zooming = null;
+    page(1);
+    check('paging follows the selected sort', current(), sortedNext);
+    sortBox.value = 'newest';
+    var changeEvent = document.createEvent('Event');
+    changeEvent.initEvent('change', false, false);
+    sortBox.dispatchEvent(changeEvent);
+    check('the select change handler still works', sort, 2);
 
     // A sort or a new query can arrive while the wall is still coasting. Stop
     // that motion against the old list before the new list changes its bounds.

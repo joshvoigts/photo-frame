@@ -58,8 +58,15 @@ function element(tag) {
     className: '',
     innerHTML: '',
     style: {},
+    listeners: {},
     getContext: () => ctx,
-    addEventListener: noop,
+    addEventListener(type, listener) {
+      (this.listeners[type] || (this.listeners[type] = [])).push(listener);
+    },
+    dispatchEvent(event) {
+      const listeners = this.listeners[event.type] || [];
+      for (const listener of listeners) listener.call(this, event);
+    },
   };
 }
 
@@ -70,6 +77,9 @@ function documentStub() {
     visibilityState: 'visible',
     title: '',
     createElement: (tag) => element(tag),
+    createEvent: () => ({
+      initEvent(type) { this.type = type; },
+    }),
     addEventListener: noop,
     getElementById: (id) => byId[id] || (byId[id] = element('div')),
     querySelector: (selector) => {
