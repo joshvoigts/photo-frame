@@ -207,6 +207,7 @@
       tap = null;
       wallGlide = null;
       wallScroll = 0;
+      wheelDelta = 0;
       touchedAt = 0;
       view.pausedUntil = 0;
       sheet = null;
@@ -781,13 +782,25 @@
 
     reset(200, 0);
     zoom = 1;
-    onWheel({ deltaY: 90, preventDefault: function () {} });
-    check('a wheel turns the wall', wallScroll, 90);
+    onWheel({ deltaY: 30, preventDefault: function () {} });
+    onWheel({ deltaY: 60, preventDefault: function () {} });
+    check('wheel deltas wait for the animation frame', wallScroll, 0);
+    step();
+    check('a wheel burst is applied in one frame', wallScroll, 90);
     onWheel({ deltaY: -100000, preventDefault: function () {} });
+    step();
     check('as far as it is allowed to go, and no further', wallScroll, 0);
     zoom = 0;
     onWheel({ deltaY: 90, preventDefault: function () {} });
     check('and not at all on a photo', wallScroll, 0);
+    check('a photo-view wheel leaves no pending delta', wheelDelta, 0);
+
+    reset(200, 0);
+    zoom = 1;
+    onWheel({ deltaY: 40, preventDefault: function () {} });
+    catchScroll();
+    check('catching a gesture applies pending wheel input', wallScroll, 40);
+    check('and clears the pending delta', wheelDelta, 0);
 
     // A glass that changes shape — a rotation, a window dragged wider — moves
     // the ends of the wall. A scroll left past the new end would put every

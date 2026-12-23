@@ -328,6 +328,10 @@ var sheetCells = [];
 // number, and everything drawn off it — the sheet, the taps, the tiles
 // worth fetching — is derived.
 var wallScroll = 0;
+// Wheel pixels waiting for the next animation frame. Keeping these separate
+// from wallScroll means a burst is applied once, rather than changing the
+// visible position on every input event.
+var wheelDelta = 0;
 // The wall coasting to a stop with no finger on it.
 var wallGlide = null;
 // A finger resting on the glass in the wall. It starts as a choice waiting to
@@ -1184,6 +1188,9 @@ function finishWallClose() {
 
 function step() {
   queued = false;
+  // Wheel input is applied here, once per painted frame, rather than on every
+  // event. Other gestures flush it through catchScroll() before they begin.
+  applyWheelDelta();
   if (slide && now() - slide.at >= slide.ms) land();
   if (zooming && now() - zooming.at >= zooming.ms) {
     zoom = zooming.to;
@@ -1375,6 +1382,7 @@ function dropGestures() {
   zoom = 0;
   wallGlide = null;
   wallScroll = 0;
+  wheelDelta = 0;
   touchedAt = 0;
   invalidateSheet();
 }
@@ -1491,6 +1499,21 @@ function scrollNow() {
   return wallGlide.from + (wallGlide.to - wallGlide.from) * easeOut(t);
 }
 
+// Apply wheel input at the animation-frame boundary. The caller already has
+// a paint scheduled from onWheel, so this only changes state and invalidates
+// the cached sheet when the clamped position actually moves.
+function applyWheelDelta() {
+  if (!wheelDelta) {
+    wheelDelta = 0;
+    return;
+  }
+  var delta = wheelDelta;
+  wheelDelta = 0;
+  var before = wallScroll;
+  wallScroll = wallClamp(wallScroll + delta);
+  if (wallScroll !== before) invalidateSheet();
+}
+
 // Lets go of whatever the wall was doing: a coast, or a drag that a second
 // finger has just interrupted. The wall stops where it actually is and is
 // pulled back inside the library, because a wall left hanging past an end has
@@ -1498,7 +1521,7 @@ function scrollNow() {
 // holding any more would otherwise go on being the wall's position. The same
 // courtesy a finger landing mid-travel pays a photo: pick it up where it is,
 // not where it was heading.
-function catchScroll() {
+function catchScroll(flushWheel) {
   // Scrolling, sorting, searching, or closing the wall cancels a deferred
   // tile opening. A later full-image arrival must not close the wall under
   // the person's new gesture.
@@ -1513,6 +1536,9 @@ function catchScroll() {
     wallScroll = scrollNow();
     wallGlide = null;
   }
+  // A wheel handler passes false so consecutive wheel events can accumulate.
+  // Other gestures flush the pending delta against the position they caught.
+  if (flushWheel !== false) applyWheelDelta();
   wallScroll = wallClamp(wallScroll);
   // A stationary tap or a cancelled pending choice does not change the
   // wall's pixels. A moving gesture can have been drawn directly without
@@ -1521,8 +1547,8 @@ function catchScroll() {
 }
 
 // Sends the wall to `to`, starting from `from`. `ms` is how long it takes:
-// nothing left a key or a wheel with a speed, so they take the flat nudge and
-// only a released finger computes its own. As with `zoomTo`, the starting
+// nothing left a key with a speed, so it takes the flat nudge and only a
+// released finger computes its own. As with `zoomTo`, the starting
 // point is the wall's own position rather than the settled number, so
 // something grabbing a coast mid-flight takes it where it actually is.
 function scrollWall(from, to, ms) {
@@ -1922,6 +1948,9 @@ function photoAt(x, y) {
 // What a tap landed on. The bottom strip belongs to the HTML controls, not
 // to the canvas; a tap there is deliberately not a sort gesture.
 function chooseAt(x, y) {
+  // A choice supersedes wheel input that has not been painted yet. The hit
+  // test must use the position the person actually saw, not a pending delta.
+  wheelDelta = 0;
   var id = photoAt(x, y);
   if (id !== -1) openCell(id);
 }
@@ -2812,18 +2841,20 @@ function onClick(event) {
 
 // A mouse wheel over the wall, for the laptop the test pages get opened on
 // and for a display with a trackpad attached. iOS never fires one, so this is
-// not a second path through the touch code — it is the same `wallScroll`,
-// moved by whatever distance the browser has already decided on the person's
-// behalf. It moves the wall outright rather than on a glide: a wheel sends a
-// notch every few milliseconds, and an ease behind each of them is a wall that
-// lags behind the finger on the trackpad.
+// not a second path through the touch code. Deltas are accumulated until
+// `step()` applies them once per painted frame; there is no easing behind the
+// input, so the wall does not lag behind a trackpad.
 function onWheel(event) {
-  if (!browsing()) return;
+  if (!browsing()) {
+    wheelDelta = 0;
+    return;
+  }
   if (event.preventDefault) event.preventDefault();
-  catchScroll();
+  // Stop a touch or coast without flushing wheel input that is already
+  // waiting for the frame. Consecutive wheel events can then accumulate.
+  catchScroll(false);
   touchedAt = now();
-  wallScroll = wallClamp(wallScroll + event.deltaY);
-  invalidateSheet();
+  wheelDelta += event.deltaY;
   requestPaint();
 }
 
