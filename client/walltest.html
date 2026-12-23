@@ -1157,6 +1157,81 @@
     finishPendingOpen(deep.id);
     check('a late arrival does not close the cancelled wall', zooming, null);
 
+    // A tile whose full image is still loading must not start a neighbourhood
+    // prefetch on the clock while the wall remains settled.
+    (function () {
+      reset(20, 0);
+      zoom = 1;
+      bake();
+      var cell = sheetCells[1];
+      var previousSocket = socket;
+      var sent = [];
+      socket = {
+        readyState: WebSocket.OPEN,
+        send: function (text) { sent.push(JSON.parse(text)); },
+      };
+      chooseAt(cell.x + cell.w / 2, cell.y + cell.h / 2);
+      check('the chosen photo is requested', sent.length, 1);
+      tick();
+      check('a pending tile does not prefetch the neighbourhood',
+        sent.length, 1);
+      socket = previousSocket;
+    })();
+
+    // A cached tile handoff updates one cell in the existing sheet. Rebuilding
+    // the whole wall here would put a screenful of blits on the main thread
+    // just as the expansion starts, which is the old-iPad stall this avoids.
+    (function () {
+      reset(20, 0);
+      holdFrames(ids(20));
+      zoom = 1;
+      bake();
+      var cell = sheetCells[1];
+      var sheetContext = sheet.getContext('2d');
+      var realSheetDraw = sheetContext.drawImage;
+      var draws = 0;
+      sheetContext.drawImage = function () { draws += 1; };
+      chooseAt(cell.x + cell.w / 2, cell.y + cell.h / 2);
+      sheetContext.drawImage = realSheetDraw;
+      check('a cached tile handoff repaints only one cell', draws, 1);
+    })();
+
+    // A handoff must preserve the same opaque strip as a full bake, even
+    // when the chosen cell is only partly above the controls.
+    (function () {
+      glass(1024, 768);
+      reset(20, 0);
+      holdFrames(ids(20));
+      zoom = 1;
+      bake();
+      var cell = null;
+      for (var i = 0; i < sheetCells.length; i++) {
+        var candidate = sheetCells[i];
+        if (candidate.y < wallBox() &&
+            candidate.y + candidate.h > wallBox()) {
+          cell = candidate;
+          break;
+        }
+      }
+      check('a partial bottom cell is available', cell !== null, true);
+      if (!cell) return;
+      var sheetContext = sheet.getContext('2d');
+      var realSheetDraw = sheetContext.drawImage;
+      var realSheetFill = sheetContext.fillRect;
+      var draws = 0;
+      var stripFills = 0;
+      sheetContext.drawImage = function () { draws += 1; };
+      sheetContext.fillRect = function (x, y, w, h) {
+        if (y === wallBox() && h === stripH()) stripFills += 1;
+      };
+      handoffCell(cell.id);
+      sheetContext.drawImage = realSheetDraw;
+      sheetContext.fillRect = realSheetFill;
+      check('the partial-cell handoff stays on the fast path', draws, 1);
+      check('the partial-cell handoff restores the controls strip',
+        stripFills, 1);
+    })();
+
     // Closing over a tile must wait for its full-size bitmap, then animate
     // that bitmap rather than the last full-size photo or a thumbnail. The
     // first photo is scrolled off the baked wall in this slow-arrival case.
@@ -1208,9 +1283,10 @@
     decodePhoto = oldDecode;
     reveal();
     var full = cache.get(closingTile.id);
-    check('the handoff bake does not draw the selected thumbnail',
+    check('the handoff repaints only the chosen cell', sheetFrames.length, 1);
+    check('the handoff does not draw the selected thumbnail',
       sheetFrames.indexOf(closingThumb), -1);
-    check('the handoff bake draws the selected full image',
+    check('the handoff draws the selected full image',
       sheetFrames.indexOf(full) >= 0, true);
     check('the full-size arrival closes over the tile', zooming.to, 0);
     check('the pending choice is cleared', pendingOpen, null);
@@ -1360,6 +1436,9 @@
       holdFrames([0]);
       zoom = 1;
       bake();
+      renderChrome();
+      check('the controls are visible before a tile opens',
+        wallControls.hidden, false);
       var cell = sheetCells[0];
       var previousSocket = socket;
       var sent = [];
@@ -1369,6 +1448,41 @@
       };
       chooseAt(cell.x + cell.w / 2, cell.y + cell.h / 2);
       check('a cached current tile sends no neighbour wants', sent.length, 0);
+      check('the close animation is still in flight', zooming.to, 0);
+      check('the controls hide as soon as the tile expands',
+        wallControls.hidden, true);
+      tick();
+      check('browsing does not prefetch the neighbourhood', sent.length, 0);
+      zooming.at = now() - ZOOM_MS - 1;
+      step();
+      check('closing the wall restores the prefetch window',
+        sent.length > 0, true);
+      socket = previousSocket;
+    })();
+
+    // A pinch released directly at the photo has no animation completion.
+    // It must finish the close just like an animated one.
+    (function () {
+      glass(1024, 768);
+      reset(20, 0);
+      holdFrames([0]);
+      zoom = 1;
+      bake();
+      renderChrome();
+      var previousSocket = socket;
+      var sent = [];
+      socket = {
+        readyState: WebSocket.OPEN,
+        send: function (text) { sent.push(JSON.parse(text)); },
+      };
+      pinch = { d0: 200, from: 1, zoom: 0 };
+      endPinch();
+      check('an immediate pinch close returns to the photo', zoom, 0);
+      check('an immediate pinch close hides the controls',
+        wallControls.hidden, true);
+      check('an immediate pinch close restores prefetch',
+        sent.length > 0, true);
+      step();
       socket = previousSocket;
     })();
 

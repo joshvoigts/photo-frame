@@ -928,6 +928,8 @@ function drawOverlays() {}
 // question nothing can answer. Written only when they change, like the plate.
 function renderChrome() {
   var wall = browsing();
+  var closing = zooming !== null && zooming.to === 0;
+  var showWallControls = wall && !closing;
   var editing = editingVisible() && !wall;
   if (hideButton && hideButton.hidden !== !editing) {
     hideButton.hidden = !editing;
@@ -936,7 +938,9 @@ function renderChrome() {
     rotateButton.hidden = !editing;
   }
   if (wallControls) {
-    if (wallControls.hidden !== !wall) wallControls.hidden = !wall;
+    if (wallControls.hidden !== !showWallControls) {
+      wallControls.hidden = !showWallControls;
+    }
     var height = stripH() + 'px';
     if (wallControls.style.height !== height) wallControls.style.height = height;
   }
@@ -1188,15 +1192,22 @@ function requestPaint() {
   requestFrame(step);
 }
 
+function finishWallClose() {
+  // The idle hold counts from the last finger on the wall, and a closed
+  // wall has no hold left to count.
+  touchedAt = 0;
+  // The wall held the slideshow's prefetch window while it was open.
+  // Restore that window now that the photo is back on the glass.
+  prefetch();
+}
+
 function step() {
   queued = false;
   if (slide && now() - slide.at >= slide.ms) land();
   if (zooming && now() - zooming.at >= zooming.ms) {
     zoom = zooming.to;
     zooming = null;
-    // The idle hold counts from the last finger on the wall, and a closed
-    // wall has no hold left to count.
-    if (zoom === 0) touchedAt = 0;
+    if (zoom === 0) finishWallClose();
   }
   if (wallGlide && now() - wallGlide.at >= wallGlide.ms) {
     wallScroll = wallGlide.to;
@@ -1313,8 +1324,21 @@ function zoomNow() {
 function zoomTo(to, from) {
   if (from === undefined) from = zoomNow();
   zoom = from;
-  if (from === to) return;
+  if (from === to) {
+    // A pinch can close all the way to the photo without an animation.
+    // Finish that close now instead of waiting for the next clock tick.
+    if (to === 0 && !browsing()) {
+      finishWallClose();
+      renderChrome();
+      requestPaint();
+    }
+    return;
+  }
   zooming = { from: from, to: to, at: now(), ms: ZOOM_MS };
+  // Update the HTML controls with the transition, not only on the next paint.
+  // In particular, a close must take the wall strip away before the photo
+  // starts growing underneath it.
+  renderChrome();
   requestPaint();
 }
 
@@ -1777,10 +1801,40 @@ function invalidateSheet() {
 // path calls finishPendingOpen and only then starts the full-size animation.
 // The wall is still the library while it waits, so a slow photo does not turn
 // a tile into a black placeholder or animate a thumbnail.
+//
+// The wall is already baked when a tile is chosen. Replacing the whole sheet
+// just to put one full-size photo under the animation is a screenful of extra
+// blits on the main thread, which is especially costly on an old iPad. Update
+// only that cell when the existing sheet is still valid; a genuinely dirty or
+// resized wall still takes the normal bake path.
+function handoffCell(id) {
+  var frame = cache.get(id);
+  if (!frame) return;
+  var backingWidth = Math.max(1, Math.round(W * DPR));
+  var backingHeight = Math.max(1, Math.round(H * DPR));
+  if (!sheet || sheet.width !== backingWidth ||
+      sheet.height !== backingHeight || sheetDirty) {
+    bake(id);
+    return;
+  }
+  var cell = cellOf(id);
+  if (!cell) {
+    bake(id);
+    return;
+  }
+  var sg = sheet.getContext('2d');
+  sg.setTransform(DPR, 0, 0, DPR, 0, 0);
+  sg.fillStyle = '#000000';
+  sg.fillRect(cell.x, cell.y, cell.w, cell.h);
+  var r = fitRect(frame, cell.x, cell.y, cell.w, cell.h);
+  sg.drawImage(frame, snap(r.x), snap(r.y), r.w, r.h);
+  // A cell can extend into the reserved strip; bake() covers it afterwards.
+  sg.fillStyle = '#000000';
+  sg.fillRect(0, wallBox(), W, stripH());
+}
+
 function closeOverCell() {
-  // Rebake even when clean: the normal wall prefers thumbnails, but this
-  // handoff must put the selected full-size bitmap under the animation.
-  bake(current());
+  handoffCell(current());
   pendingOpen = null;
   closeWall();
 }
@@ -1793,17 +1847,13 @@ function finishPendingOpen(id) {
 function openCell(id) {
   var to = place[id];
   if (to === undefined) return;
-  var changed = to !== view.index;
-  if (changed) {
-    view.index = to;
-    invalidateSheet();
-  }
+  if (to !== view.index) view.index = to;
   // Ask the chosen photo now, including an explicit retry after a failed
-  // decode. Changing the index also refreshes the slideshow's neighbourhood;
-  // otherwise opening one tile does not fetch a whole window.
+  // decode. Do not fetch the rest of the slideshow neighbourhood here:
+  // prefetch() is held while the wall is open, and those large decodes would
+  // compete with the expansion on an old iPad.
   pendingOpen = id;
   askFor(id, true);
-  if (changed) prefetch();
   if (cache.has(id)) {
     closeOverCell();
     return;
@@ -1999,8 +2049,12 @@ function nudgeWall(dy) {
 // The photo on the glass is asked for first. Arrivals are handled in the
 // order they come back and each one costs a scale, so on a cold start the
 // one being looked at should not queue behind the one behind it.
+//
+// The wall holds the slideshow, so browsing must not keep decoding a whole
+// neighbourhood in the background. A tile choice asks for its own photo
+// explicitly; the window is restored when the wall closes.
 function prefetch() {
-  if (count() === 0) return;
+  if (count() === 0 || browsing()) return;
   askFor(at(view.index));
   for (var d = -BEHIND; d <= AHEAD; d++) askFor(at(neighbour(view.index, d)));
 }
