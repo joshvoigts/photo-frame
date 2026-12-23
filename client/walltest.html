@@ -986,6 +986,25 @@
       check('so the wall asks for it again', thumbAsked[cell.id], true);
     })();
 
+    // Background announcements for a photo this display did not request are
+    // not a reason to rebuild the sheet. The server sends these for its whole
+    // first pass, including photos outside the current wall.
+    (function () {
+      reset(20, 3);
+      view.thumbs = true;
+      zoom = 1;
+      bake();
+      var cell = cells()[0];
+      delete thumbAsked[cell.id];
+      sheetDirty = false;
+      onThumb(cell.id);
+      check(
+        'an unrequested background copy does not repaint the wall',
+        sheetDirty,
+        false
+      );
+    })();
+
     // And a slideshow does not get out of the way for a tile nobody can see.
     reset(20, 3);
     view.thumbs = true;

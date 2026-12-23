@@ -120,7 +120,14 @@ pub async fn handle_connection(
       .await;
     }
     Some(path) => {
-      println!("{peer} {}", String::from_utf8_lossy(path));
+      // Thumbnail requests are the highest-frequency log line on a wall.
+      // Keep them out of the journal unless diagnostics were explicitly
+      // enabled; other static routes remain visible.
+      if path.starts_with(b"/thumbs/") {
+        debug!("{peer} {}", String::from_utf8_lossy(path));
+      } else {
+        println!("{peer} {}", String::from_utf8_lossy(path));
+      }
       let _ = serve_static(&mut stream, path, &thumbs, &demand).await;
     }
     None => {

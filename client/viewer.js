@@ -2228,6 +2228,11 @@ function onRemoved(id) {
 // that did not exist yet is a tile that stays black until the page is reloaded,
 // however many copies arrive after it.
 function onThumb(id) {
+  // The server broadcasts background thumbnail work to every display. Only
+  // a tile this display actually asked for needs its retry latch cleared and
+  // its sheet invalidated; repainting for the whole library makes a large
+  // first pass compete with search responses.
+  if (!thumbAsked[id]) return;
   delete thumbAsked[id];
   // Only worth the work while the wall is what is on the glass. A slideshow
   // will ask again on its own the next time the wall opens, and repainting a
