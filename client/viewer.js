@@ -1585,8 +1585,9 @@ function showCurrent() {
 // plus one row above and below. That band is the whole of the wall's ambition
 // — a row outside it is not drawn, not tapped and not fetched, which is what
 // a wall over forty thousand photographs costs a few kilobytes instead of
-// forty thousand. The slack row either side is so a wall mid-flick has tiles
-// to scroll into rather than a black band chasing the last one drawn.
+// forty thousand. The slack row either side is fetched, though not drawn,
+// so a wall mid-flick scrolls into copies already on hand rather than black
+// tiles that have only just been asked for.
 //
 // Screen coordinates, including the scroll: a cell's `y` is where it is on
 // the glass this instant, which is the same arithmetic a tap is answered with.
@@ -1607,7 +1608,6 @@ function cells() {
   var last = clamp(Math.ceil((y + box - pad) / step), 0, rows - 1);
   for (var r = first; r <= last; r++) {
     var top = pad + r * step - y;
-    if (top >= box || top + tile <= 0) continue;
     for (var c = 0; c < cols; c++) {
       var i = r * cols + c;
       if (i >= list.length) break;
@@ -1704,7 +1704,8 @@ function bake(fullId) {
     // the one moment the frame is willing to pay for it. Asking only when
     // there is nothing to draw keeps the wire quiet: the rows already in
     // hand cost nothing extra, and a wall scrolled into the part of the
-    // library nobody has looked at fetches the copies it can see and no more.
+    // library nobody has looked at fetches the copies in the band — the rows
+    // on the glass plus one slack row either side — and no more.
     var frame = (cell.id === fullId ? cache.get(cell.id) : null) ||
       thumbs.get(cell.id) || cache.get(cell.id);
     // A photo whose copy has not arrived gets nothing at all: no card, no
@@ -1715,6 +1716,10 @@ function bake(fullId) {
       askThumb(cell.id);
       continue;
     }
+    // A slack row is wholly off the glass, so drawing it would only pay for
+    // blits the canvas clips away. Its copy was asked for above if it was
+    // not already on hand, which is all a slack row is for.
+    if (cell.y >= wallBox() || cell.y + cell.h <= 0) continue;
     sg.fillStyle = '#000000';
     sg.fillRect(cell.x, cell.y, cell.w, cell.h);
     var r = fitRect(frame, cell.x, cell.y, cell.w, cell.h);
