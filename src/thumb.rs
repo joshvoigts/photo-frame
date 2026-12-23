@@ -77,7 +77,7 @@ use image::{
 use std::{
   collections::{HashMap, HashSet, VecDeque},
   fs::{self, File},
-  io::{BufReader, BufWriter, ErrorKind, Read, Write},
+  io::{BufWriter, Cursor, ErrorKind, Write},
   path::{Path, PathBuf},
   sync::{Arc, Mutex},
   time::Duration,
@@ -111,12 +111,6 @@ pub const EDGE: u32 = 640;
 /// showing its own work at tile size; past it the file grows to hold detail a
 /// 300-pixel box cannot display.
 const QUALITY: u8 = 74;
-
-/// How many bytes of a file's head are read looking for its orientation. The
-/// Exif block sits at the front of both formats that carry one, so this is
-/// generous by orders of magnitude — it exists so a stray tag near the start of
-/// a twelve-megabyte file costs 256KB rather than a whole read.
-const HEAD: u64 = 256 * 1024;
 
 /// The biggest photograph this will decode, in pixels.
 ///
@@ -458,8 +452,15 @@ fn write_serialized(job: &Job) -> Result<(), String> {
 /// half a JPEG. A tile that arrives mid-generation gets the 404 it would have
 /// got anyway, and is told once the file is really there.
 fn write(job: &Job) -> Result<(), String> {
-  let orientation = head_orientation(&job.keeper)?;
-  let decoded = decode(&job.keeper)?;
+  // Read the keeper once for both operations. In particular, do not limit the
+  // orientation read to a prefix: rotation may have appended a new IFD0 at the
+  // end of a large EXIF block.
+  let bytes = fs::read(&job.keeper).map_err(|err| err.to_string())?;
+  let orientation = exif::orientation(&bytes);
+  let decoded = decode_bytes(&bytes)?;
+  // The decoder owns the pixels; release the compressed buffer before making
+  // the full-size RGBA copies.
+  drop(bytes);
   // Turned and flattened to three channels at full size, then shrunk once:
   // one resample rather than two, and a PNG with a soft alpha edge reaches the
   // same black ground as every JPEG beside it *before* shrinking blurs it into
@@ -542,25 +543,13 @@ fn fitted(width: u32, height: u32) -> (u32, u32) {
   }
 }
 
-/// The `Orientation` a file carries, read from its first bytes.
-fn head_orientation(path: &Path) -> Result<u16, String> {
-  let file = File::open(path).map_err(|err| err.to_string())?;
-  let mut head = Vec::new();
-  BufReader::new(file)
-    .take(HEAD)
-    .read_to_end(&mut head)
-    .map_err(|err| err.to_string())?;
-  Ok(exif::orientation(&head))
-}
-
-/// Decodes a keeper, refusing one whose own header claims more than
+/// Decodes an in-memory keeper, refusing one whose own header claims more than
 /// [`MAX_PIXELS`].
-fn decode(path: &Path) -> Result<DynamicImage, String> {
+fn decode_bytes(bytes: &[u8]) -> Result<DynamicImage, String> {
   // The extension has already been through `is_photo`, so this is a guess the
   // scan made; guessing again is what reads a file honestly when a `.jpg` turns
   // out to hold a PNG.
-  let reader = ImageReader::open(path)
-    .map_err(|err| err.to_string())?
+  let reader = ImageReader::new(Cursor::new(bytes))
     .with_guessed_format()
     .map_err(|err| err.to_string())?;
   let decoder =
@@ -738,6 +727,25 @@ mod tests {
     image.save(path).unwrap();
   }
 
+  /// A PNG chunk with a real CRC, for metadata fixtures that must survive the
+  /// decoder as well as the writer.
+  fn png_chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    let mut crc = 0xffff_ffffu32;
+    for &byte in &out[4..] {
+      crc ^= u32::from(byte);
+      for _ in 0..8 {
+        let mask = 0u32.wrapping_sub(crc & 1);
+        crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+      }
+    }
+    out.extend_from_slice(&(!crc).to_be_bytes());
+    out
+  }
+
   fn placeholders(dir: &Path, count: u32) -> Arc<Vec<Job>> {
     Arc::new(
       (0..count)
@@ -788,6 +796,44 @@ mod tests {
     );
     assert_eq!(decode_size(&canonical), (213, 640));
     assert!(!alternate.exists());
+    fs::remove_dir_all(&dir).ok();
+  }
+
+  #[test]
+  fn large_exif_rotation_regenerates_an_oriented_thumbnail() {
+    let dir = scratch("large-exif");
+    let keeper_path = dir.join("final").join("keeper.png");
+    fs::create_dir_all(keeper_path.parent().unwrap()).unwrap();
+    keeper(&keeper_path);
+
+    // An empty IFD0 followed by enough trailing data to put the new IFD0 past
+    // the old 256 KiB orientation prefix. The rest of the TIFF is zeroed.
+    let mut tiff = vec![0; 256 * 1024];
+    tiff[..2].copy_from_slice(b"II");
+    tiff[2..4].copy_from_slice(&42u16.to_le_bytes());
+    tiff[4..8].copy_from_slice(&8u32.to_le_bytes());
+
+    let png = fs::read(&keeper_path).unwrap();
+    assert_eq!(&png[12..16], b"IHDR");
+    let at = 8 + 12 + 13; // PNG signature and the 13-byte IHDR chunk
+    let chunk = png_chunk(b"eXIf", &tiff);
+    let mut with_exif = Vec::with_capacity(png.len() + chunk.len());
+    with_exif.extend_from_slice(&png[..at]);
+    with_exif.extend_from_slice(&chunk);
+    with_exif.extend_from_slice(&png[at..]);
+    fs::write(&keeper_path, with_exif).unwrap();
+
+    let thumb = dir.join("thumbs").join("keeper.jpg");
+    let job = job(0, keeper_path.clone(), thumb.clone());
+    let rotating_path = keeper_path.clone();
+    let edited = edit_and_remake(Some(&job), None, move || {
+      crate::exif_write::rotate_file(&rotating_path)
+    })
+    .unwrap();
+    assert_eq!(edited.orientation, 6);
+    edited.thumbnail.unwrap();
+    // 1200x400 turned clockwise is 400x1200, then fitted to 213x640.
+    assert_eq!(decode_size(&thumb), (213, 640));
     fs::remove_dir_all(&dir).ok();
   }
 
@@ -1286,7 +1332,7 @@ mod tests {
 
   /// The rule that breaks quietly, end to end. A keeper stored the way a phone stores
   /// one — sideways, with a tag saying which way to turn it — and a tile written from
-  /// it by `write`, which is the whole path: the tag read off the head of the file,
+  /// it by `write`, which is the whole path: the tag read from the file,
   /// the turn, the shrink, the encode, the rename. Both halves are asserted on the
   /// file that landed, not on an intermediate image: the corners say the turn went
   /// into the pixels, and a byte scan says no tag is left for a viewer to disagree
@@ -1309,22 +1355,24 @@ mod tests {
     // Three claims about the fixture before anything is made from it, because a
     // fixture that quietly lost its tag would let everything below pass by proving
     // nothing.
+    let keeper_bytes = fs::read(&keeper_path).unwrap();
     assert_eq!(
-      head_orientation(&keeper_path).unwrap(),
+      exif::orientation(&keeper_bytes),
       6,
-      "the tag has to be readable from the head of the file"
+      "the tag has to be readable from the file"
     );
-    let raw = decode(&keeper_path).unwrap().to_rgba8();
+    let raw = decode_bytes(&keeper_bytes).unwrap().to_rgba8();
     assert!(
       raw.width() > raw.height(),
       "the stored pixels are already upright, so the tile proves nothing"
     );
-    assert!(carries_exif(&fs::read(&keeper_path).unwrap()));
+    assert!(carries_exif(&keeper_bytes));
 
     let thumb = thumbs.join("IMG_4000.jpg");
     write(&job(0, keeper_path, thumb.clone())).unwrap();
 
-    let tile = decode(&thumb).unwrap().to_rgba8();
+    let tile =
+      decode_bytes(&fs::read(&thumb).unwrap()).unwrap().to_rgba8();
     assert_eq!(
       tile.dimensions(),
       upright.dimensions(),

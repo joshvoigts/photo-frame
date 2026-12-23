@@ -1,9 +1,11 @@
 //! Lossless EXIF orientation edits for the persistent rotate command.
 //!
 //! The pixel payload is never decoded or re-encoded here. Existing EXIF
-//! orientation entries are changed in place. A minimal EXIF block is added
-//! only when the file has no EXIF block at all; an existing block without an
-//! orientation entry is refused rather than risking TIFF offset repair.
+//! orientation entries are normalized without moving their values. If an
+//! existing block has no
+//! orientation entry, a new IFD0 is appended with the tag while all existing
+//! TIFF-relative offsets stay put. A minimal EXIF block is added only when
+//! the file has no EXIF block at all.
 
 use crate::exif;
 use std::{
@@ -113,6 +115,7 @@ pub fn neutralize(bytes: &mut [u8]) -> Result<(), String> {
 
 #[derive(Clone, Copy)]
 struct JpegSpan {
+  start: usize,
   tiff: usize,
   end: usize,
 }
@@ -151,6 +154,7 @@ fn jpeg_span(bytes: &[u8]) -> Result<Option<JpegSpan>, String> {
       && &bytes[payload..payload + EXIF_HEADER.len()] == EXIF_HEADER
     {
       return Ok(Some(JpegSpan {
+        start: at,
         tiff: payload + EXIF_HEADER.len(),
         end,
       }));
@@ -177,32 +181,37 @@ fn jpeg_insert_at(bytes: &[u8]) -> Result<usize, String> {
   Ok(at)
 }
 
-fn write_jpeg(bytes: &[u8], value: u16) -> Result<Vec<u8>, String> {
-  if let Some(span) = jpeg_span(bytes)? {
-    let mut out = bytes.to_vec();
-    let changed = update_tiff(&mut out[span.tiff..span.end], value)?;
-    if !changed {
-      return Err(
-        "EXIF block has no Orientation entry; refusing to rewrite it"
-          .into(),
-      );
-    }
-    return Ok(out);
-  }
-
-  let tiff = minimal_tiff(value);
-  let mut payload =
-    Vec::with_capacity(EXIF_HEADER.len() + tiff.len());
-  payload.extend_from_slice(EXIF_HEADER);
-  payload.extend_from_slice(&tiff);
-  let length = payload.len() + 2;
+fn jpeg_exif_segment(tiff: &[u8]) -> Result<Vec<u8>, String> {
+  let payload = EXIF_HEADER
+    .len()
+    .checked_add(tiff.len())
+    .ok_or_else(|| "EXIF block is too large".to_string())?;
+  let length = payload
+    .checked_add(2)
+    .ok_or_else(|| "EXIF block is too large".to_string())?;
   if length > u16::MAX as usize {
     return Err("EXIF block is too large".into());
   }
   let mut segment = Vec::with_capacity(length + 2);
   segment.extend_from_slice(&[0xff, 0xe1]);
   segment.extend_from_slice(&(length as u16).to_be_bytes());
-  segment.extend_from_slice(&payload);
+  segment.extend_from_slice(EXIF_HEADER);
+  segment.extend_from_slice(tiff);
+  Ok(segment)
+}
+
+fn write_jpeg(bytes: &[u8], value: u16) -> Result<Vec<u8>, String> {
+  if let Some(span) = jpeg_span(bytes)? {
+    let tiff = tiff_for_write(&bytes[span.tiff..span.end], value)?;
+    let segment = jpeg_exif_segment(&tiff)?;
+    let mut out = Vec::with_capacity(bytes.len() + segment.len());
+    out.extend_from_slice(&bytes[..span.start]);
+    out.extend_from_slice(&segment);
+    out.extend_from_slice(&bytes[span.end..]);
+    return Ok(out);
+  }
+
+  let segment = jpeg_exif_segment(&minimal_tiff(value))?;
   let at = jpeg_insert_at(bytes)?;
   let mut out = Vec::with_capacity(bytes.len() + segment.len());
   out.extend_from_slice(&bytes[..at]);
@@ -265,28 +274,35 @@ fn png_insert_at(bytes: &[u8]) -> Result<usize, String> {
   Ok(end)
 }
 
+fn png_exif_chunk(tiff: &[u8]) -> Result<Vec<u8>, String> {
+  if tiff.len() > u32::MAX as usize {
+    return Err("EXIF block is too large".into());
+  }
+  let capacity = tiff
+    .len()
+    .checked_add(12)
+    .ok_or_else(|| "EXIF block is too large".to_string())?;
+  let mut chunk = Vec::with_capacity(capacity);
+  chunk.extend_from_slice(&(tiff.len() as u32).to_be_bytes());
+  chunk.extend_from_slice(b"eXIf");
+  chunk.extend_from_slice(tiff);
+  let crc = crc32(&chunk[4..]);
+  chunk.extend_from_slice(&crc.to_be_bytes());
+  Ok(chunk)
+}
+
 fn write_png(bytes: &[u8], value: u16) -> Result<Vec<u8>, String> {
   if let Some(span) = png_span(bytes)? {
-    let mut out = bytes.to_vec();
-    let changed = update_tiff(&mut out[span.data..span.end], value)?;
-    if !changed {
-      return Err(
-        "EXIF block has no Orientation entry; refusing to rewrite it"
-          .into(),
-      );
-    }
-    let crc = crc32(&out[span.data - 4..span.end]);
-    out[span.end..span.chunk_end].copy_from_slice(&crc.to_be_bytes());
+    let tiff = tiff_for_write(&bytes[span.data..span.end], value)?;
+    let chunk = png_exif_chunk(&tiff)?;
+    let mut out = Vec::with_capacity(bytes.len() + chunk.len());
+    out.extend_from_slice(&bytes[..span.data - 8]);
+    out.extend_from_slice(&chunk);
+    out.extend_from_slice(&bytes[span.chunk_end..]);
     return Ok(out);
   }
 
-  let tiff = minimal_tiff(value);
-  let mut chunk = Vec::with_capacity(tiff.len() + 12);
-  chunk.extend_from_slice(&(tiff.len() as u32).to_be_bytes());
-  chunk.extend_from_slice(b"eXIf");
-  chunk.extend_from_slice(&tiff);
-  let crc = crc32(&chunk[4..]);
-  chunk.extend_from_slice(&crc.to_be_bytes());
+  let chunk = png_exif_chunk(&minimal_tiff(value))?;
   let at = png_insert_at(bytes)?;
   let mut out = Vec::with_capacity(bytes.len() + chunk.len());
   out.extend_from_slice(&bytes[..at]);
@@ -325,7 +341,14 @@ fn update_tiff(block: &mut [u8], value: u16) -> Result<bool, String> {
   Ok(true)
 }
 
-fn orientation_entry(block: &[u8]) -> Result<Option<usize>, String> {
+struct Ifd0 {
+  little: bool,
+  at: usize,
+  count: usize,
+  next_at: usize,
+}
+
+fn ifd0(block: &[u8]) -> Result<Ifd0, String> {
   if block.len() < 8 {
     return Err("truncated TIFF header".into());
   }
@@ -337,25 +360,110 @@ fn orientation_entry(block: &[u8]) -> Result<Option<usize>, String> {
   if read16(block, 2, little) != 42 {
     return Err("invalid TIFF magic".into());
   }
-  let ifd = read32(block, 4, little) as usize;
-  if ifd + 2 > block.len() {
+  let at = read32(block, 4, little) as usize;
+  if at < 8 || at > block.len() || block.len() - at < 2 {
     return Err("TIFF IFD0 is outside the EXIF block".into());
   }
-  let count = read16(block, ifd, little) as usize;
-  let entries = ifd
+  let count = read16(block, at, little) as usize;
+  let next_at = at
     .checked_add(2)
     .and_then(|at| at.checked_add(count.checked_mul(12)?))
     .ok_or_else(|| "TIFF IFD0 is too large".to_string())?;
-  if entries + 4 > block.len() {
+  if next_at > block.len() || block.len() - next_at < 4 {
     return Err("truncated TIFF IFD0".into());
   }
-  for index in 0..count {
-    let at = ifd + 2 + index * 12;
-    if read16(block, at, little) == ORIENTATION {
+  Ok(Ifd0 {
+    little,
+    at,
+    count,
+    next_at,
+  })
+}
+
+fn orientation_entry(block: &[u8]) -> Result<Option<usize>, String> {
+  let ifd = ifd0(block)?;
+  for index in 0..ifd.count {
+    let at = ifd.at + 2 + index * 12;
+    if read16(block, at, ifd.little) == ORIENTATION {
       return Ok(Some(at));
     }
   }
   Ok(None)
+}
+
+/// Add an inline Orientation entry without invalidating TIFF offsets.
+///
+/// The TIFF header and every existing value stay at the same offset. Copy
+/// the old IFD0 entries into a new word-aligned IFD0 at the end of the block,
+/// insert the new SHORT in tag order, and point the header at that copy. The
+/// copied entries still name the original out-of-line values, and the old
+/// next-IFD pointer is copied unchanged. The old IFD is simply left behind.
+fn insert_orientation(
+  block: &[u8],
+  value: u16,
+) -> Result<Vec<u8>, String> {
+  let ifd = ifd0(block)?;
+  if ifd.count == u16::MAX as usize {
+    return Err("TIFF IFD0 has too many entries".into());
+  }
+  let new_at = block
+    .len()
+    .checked_add(block.len() % 2)
+    .ok_or_else(|| "EXIF block is too large".to_string())?;
+  if new_at > u32::MAX as usize {
+    return Err("EXIF block is too large".into());
+  }
+  let new_count = ifd.count + 1;
+  let new_len = new_at
+    .checked_add(2)
+    .and_then(|at| at.checked_add(new_count.checked_mul(12)?))
+    .and_then(|at| at.checked_add(4))
+    .ok_or_else(|| "EXIF block is too large".to_string())?;
+
+  // IFD entries are kept in tag order where the existing block has that
+  // order. Copying the entries verbatim is what preserves their value offsets.
+  let mut insert_at = ifd.count;
+  for index in 0..ifd.count {
+    let at = ifd.at + 2 + index * 12;
+    if read16(block, at, ifd.little) > ORIENTATION {
+      insert_at = index;
+      break;
+    }
+  }
+
+  let mut out = Vec::with_capacity(new_len);
+  out.extend_from_slice(block);
+  // resize also supplies the alignment byte when the old block is odd-sized.
+  out.resize(new_at + 2, 0);
+  write32(&mut out, 4, new_at as u32, ifd.little);
+  write16(&mut out, new_at, new_count as u16, ifd.little);
+  for index in 0..=ifd.count {
+    if index == insert_at {
+      let at = out.len();
+      out.resize(at + 12, 0);
+      write16(&mut out, at, ORIENTATION, ifd.little);
+      write16(&mut out, at + 2, 3, ifd.little);
+      write32(&mut out, at + 4, 1, ifd.little);
+      write16(&mut out, at + 8, value, ifd.little);
+    }
+    if index < ifd.count {
+      let old = ifd.at + 2 + index * 12;
+      out.extend_from_slice(&block[old..old + 12]);
+    }
+  }
+  out.extend_from_slice(&block[ifd.next_at..ifd.next_at + 4]);
+  Ok(out)
+}
+
+fn tiff_for_write(
+  block: &[u8],
+  value: u16,
+) -> Result<Vec<u8>, String> {
+  let mut out = block.to_vec();
+  if update_tiff(&mut out, value)? {
+    return Ok(out);
+  }
+  insert_orientation(block, value)
 }
 
 fn read16(bytes: &[u8], at: usize, little: bool) -> u16 {
@@ -425,6 +533,42 @@ mod tests {
     out.extend_from_slice(&value.to_be_bytes());
     out.extend_from_slice(&[0, 0]);
     out.extend_from_slice(&0u32.to_be_bytes());
+    out
+  }
+
+  fn empty_tiff(big: bool) -> Vec<u8> {
+    let little = !big;
+    let mut out = vec![0; 14];
+    out[..2].copy_from_slice(if big { b"MM" } else { b"II" });
+    write16(&mut out, 2, 42, little);
+    write32(&mut out, 4, 8, little);
+    write16(&mut out, 8, 0, little);
+    write32(&mut out, 10, 0, little);
+    out
+  }
+
+  fn metadata_tiff(big: bool) -> Vec<u8> {
+    let little = !big;
+    let mut out = vec![0; 60];
+    out[..2].copy_from_slice(if big { b"MM" } else { b"II" });
+    write16(&mut out, 2, 42, little);
+    write32(&mut out, 4, 8, little);
+    write16(&mut out, 8, 2, little);
+
+    // ImageDescription: six ASCII bytes stored out of line at offset 40.
+    write16(&mut out, 10, 0x010e, little);
+    write16(&mut out, 12, 2, little);
+    write32(&mut out, 14, 6, little);
+    write32(&mut out, 18, 40, little);
+    // ExifIFD: a pointer to an empty sub-IFD at offset 54. Its tag is above
+    // Orientation, so insertion has to happen between the two old entries.
+    write16(&mut out, 22, 0x8769, little);
+    write16(&mut out, 24, 4, little);
+    write32(&mut out, 26, 1, little);
+    write32(&mut out, 30, 54, little);
+    // IFD0 is followed by another IFD at offset 48.
+    write32(&mut out, 34, 48, little);
+    out[40..46].copy_from_slice(b"hello\0");
     out
   }
 
@@ -552,15 +696,77 @@ mod tests {
   }
 
   #[test]
-  fn an_existing_block_without_the_tag_is_refused() {
-    let mut empty = Vec::new();
-    empty.extend_from_slice(b"II");
-    empty.extend_from_slice(&42u16.to_le_bytes());
-    empty.extend_from_slice(&8u32.to_le_bytes());
-    empty.extend_from_slice(&0u16.to_le_bytes());
-    empty.extend_from_slice(&0u32.to_le_bytes());
-    let original = jpeg(Some(&empty));
-    assert!(rotate_bytes(&original).is_err());
+  fn an_existing_block_without_the_tag_gets_one() {
+    for big in [false, true] {
+      let empty = empty_tiff(big);
+      let original = jpeg(Some(&empty));
+      let (updated, orientation) = rotate_bytes(&original).unwrap();
+      assert_eq!(orientation, 6);
+      assert_eq!(exif::orientation(&updated), 6);
+      assert!(updated.ends_with(&original[original.len() - 6..]));
+      // Once inserted, later turns update that entry instead of adding IFDs.
+      let (again, orientation) = rotate_bytes(&updated).unwrap();
+      assert_eq!(orientation, 3);
+      assert_eq!(again.len(), updated.len());
+      let mut wire = updated.clone();
+      neutralize(&mut wire).unwrap();
+      assert_eq!(exif::orientation(&wire), 1);
+
+      let original = png(Some(&empty));
+      let (updated, orientation) = rotate_bytes(&original).unwrap();
+      assert_eq!(orientation, 6);
+      assert_eq!(exif::orientation(&updated), 6);
+      assert!(updated.ends_with(&original[original.len() - 6..]));
+      let mut wire = updated;
+      neutralize(&mut wire).unwrap();
+      assert_eq!(exif::orientation(&wire), 1);
+    }
+  }
+
+  #[test]
+  fn an_ifd0_overlapping_the_header_is_refused() {
+    let mut block = vec![0; 58];
+    block[..2].copy_from_slice(b"II");
+    write16(&mut block, 2, 42, true);
+    // The offset itself is also the IFD count at offset 4: four entries.
+    // Four zero entries and a next pointer make the old structural walk accept
+    // this malformed block, so the header-overlap check has to reject it.
+    write32(&mut block, 4, 4, true);
+    assert!(rotate_bytes(&jpeg(Some(&block))).is_err());
+  }
+
+  #[test]
+  fn adding_orientation_preserves_existing_tiff_offsets() {
+    for big in [false, true] {
+      let original = metadata_tiff(big);
+      let little = !big;
+      let updated = insert_orientation(&original, 6).unwrap();
+      let ifd = ifd0(&updated).unwrap();
+      assert!(ifd.at >= original.len());
+      assert_eq!(ifd.count, 3);
+      assert_eq!(&updated[40..46], b"hello\0");
+      assert_eq!(read32(&updated, ifd.next_at, little), 48);
+
+      // Both old entries are copied byte-for-byte, including their offsets.
+      for old_at in [10, 22] {
+        let tag = read16(&original, old_at, little);
+        let mut found = false;
+        for index in 0..ifd.count {
+          let at = ifd.at + 2 + index * 12;
+          if read16(&updated, at, little) == tag {
+            assert_eq!(
+              &updated[at..at + 12],
+              &original[old_at..old_at + 12]
+            );
+            found = true;
+          }
+        }
+        assert!(found);
+      }
+      let at = orientation_entry(&updated).unwrap().unwrap();
+      assert_eq!(read16(&updated, at + 2, little), 3);
+      assert_eq!(read16(&updated, at + 8, little), 6);
+    }
   }
 
   #[test]

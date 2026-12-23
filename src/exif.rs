@@ -29,10 +29,12 @@
 //!
 //! `exif_write.rs` composes a requested clockwise turn with the tag already in
 //! the keeper and updates that tag without decoding or re-encoding pixels.
-//! Existing entries are changed in place; a minimal block is added only when
-//! there is no EXIF block. The wire normalization described above is separate
-//! from that persistent edit: it affects only the bytes sent to a display, not
-//! the keeper on disk.
+//! Existing entries are normalized without moving their values; an existing
+//! block without the tag gets a new IFD0 containing it while existing TIFF
+//! offsets stay untouched.
+//! A minimal block is added only when there is no EXIF block. The wire
+//! normalization described above is separate from that persistent edit: it
+//! affects only the bytes sent to a display, not the keeper on disk.
 
 /// `Orientation`'s tag number, and the only tag worth the walk.
 const ORIENTATION: u16 = 0x0112;
@@ -53,10 +55,10 @@ const EXIF_HEADER: &[u8] = b"Exif\0\0";
 /// that did not need it is the same shrug turned ninety degrees, and guessing
 /// loudly would be worse than guessing quietly.
 ///
-/// Only the head of a file is passed, and only the head is needed: the Exif
-/// block sits in the first few kilobytes of a JPEG or ahead of the pixels in a
-/// PNG, so a scan that runs to the end of a twelve-megabyte file has already
-/// gone wrong.
+/// The caller supplies either a complete file or a prefix containing the
+/// complete EXIF block. A truncated block is treated as unreadable and yields
+/// 1; thumbnail generation supplies the complete file so an IFD appended at the
+/// end of a large EXIF block is still visible.
 pub fn orientation(head: &[u8]) -> u16 {
   if let Some(tiff) = jpeg_exif(head) {
     return tiff_orientation(tiff);

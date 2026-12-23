@@ -529,6 +529,9 @@ function setSort(next) {
   if (sortBox) sortBox.value = SORTS[sort];
   applySort(was);
   wallScroll = wallClamp(wallScroll);
+  // The photo stayed selected, but its row may have moved a long way under
+  // the old scroll offset. Bring that same photo back into the visible rows.
+  showCurrent();
   invalidateSheet();
   prefetch();
   requestPaint();
@@ -2942,9 +2945,9 @@ function onKeyDown(event) {
     // to whichever of the two views is not on the glass. From a photo that
     // reads as "get me out of this full-bleed thing", which is the same
     // instinct as zooming out of it, and from the wall it reads exactly as
-    // it looks. If editing is open, Escape closes that small overlay first.
-    if (!browsing() && editingVisible()) setEditing(false);
-    else if (browsing()) closeWall();
+    // it looks. Opening the wall also dismisses the editing overlay; it is
+    // not a separate first step that eats the key press.
+    if (browsing()) closeWall();
     else openWall();
   } else if (event.key === 'Enter') {
     // The wall is only for viewing, so there is nothing to confirm on it:

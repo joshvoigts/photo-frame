@@ -1883,6 +1883,31 @@
     chooseAt(W / 2, H - 2);
     check('the controls strip does not change the order', sort, 0);
 
+    // Changing order moves the selected photo to a new row. The wall must
+    // follow that photo rather than leaving the old scroll offset behind.
+    (function () {
+      glass(1024, 768);
+      reset(200, 19);
+      zoom = 1;
+      wallScroll = 0;
+      function selectedVisible() {
+        var list = cells();
+        for (var i = 0; i < list.length; i++) {
+          var cell = list[i];
+          if (cell.id === current() && cell.y >= 0 &&
+              cell.y + cell.h <= wallBox() + 0.001) return true;
+        }
+        return false;
+      }
+      setSort(1);
+      check('sorting keeps the selected photo', current(), 19);
+      check('and scrolls its new row into view', selectedVisible(), true);
+      setSort(2);
+      check('a second sort keeps it in view too', selectedVisible(), true);
+      setSort(0);
+      check('and returning to shuffle keeps it in view', selectedVisible(), true);
+    })();
+
     // Select elements can emit `input` before `change` on touch browsers.
     // Exercise the registered input handler, then make sure paging still uses
     // the order that the wall just displayed.
@@ -2081,6 +2106,20 @@
     check('two fingers back on it are not a choice', atWall(), false);
     pinch = null;
     zoom = 0;
+
+    // Esc is a view change even when the photo's editing overlay is up.
+    // Opening the wall dismisses that overlay as part of the same action.
+    (function () {
+      reset(20, 10);
+      setEditing(true);
+      renderChrome();
+      check('the editing controls are showing before Esc', hideButton.hidden, false);
+      onKeyDown({ key: 'Escape' });
+      check('Esc opens tile view with editing controls showing', zooming.to, 1);
+      check('and dismisses the editing overlay', editingVisible(), false);
+      check('and hides both photo controls',
+        hideButton.hidden && rotateButton.hidden, true);
+    })();
 
     // The keyboard gets the same wall, and has to grab the animation where it
     // actually is: `zoom` stays at zero until the travel lands, so a closing
