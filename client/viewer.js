@@ -275,6 +275,14 @@ function revisionOf(id) {
 // tile can be filled without waiting on the prefetch window at all. The
 // glass never draws from here: a photo you are looking at is the file.
 var thumbs = new Map();
+// Loaded images waiting for their first draw. A burst of image onload events
+// must not turn into one paint that draws a whole row of new bitmaps.
+var thumbArrivals = [];
+// Requests waiting to create an Image, and the queue entries keyed by id.
+// Keeping these separate from thumbAsked lets a server announcement cancel
+// an unsent request without confusing it with one already in flight.
+var thumbRequests = [];
+var thumbQueued = {};
 // Ids whose small copy has been asked for, whether it came back or not. A
 // library with no thumbnails is ordinary, and without this a wall would ask
 // again for every missing one on every frame it repaints.
@@ -1202,6 +1210,9 @@ function step() {
     wallGlide = null;
     invalidateSheet();
   }
+  // Release work only after the frame's transitions have settled. Otherwise
+  // the last close or glide frame can start a request for the old wall.
+  releaseThumbs();
   paint();
   // A photo still travelling asks for the next frame itself. A finger on
   // the glass does not: it is repainted by the touchmove that moved it,
@@ -1409,6 +1420,10 @@ function stripH() {
 // row ends exactly at the controls strip looks like a wall that stops there,
 // and the half tile is the thing that tells a person to drag.
 var WALL_ROWS = 2.25;
+// Extra rows fetched but not drawn. Two rows of lead time let a fast scroll
+// reach photographs whose copies are already arriving, without fetching the
+// whole library.
+var WALL_SLACK_ROWS = 2;
 
 // Everything the wall is laid out inside: the glass, above the strip.
 function wallBox() {
@@ -1599,12 +1614,12 @@ function showCurrent() {
 }
 
 // The tiles on the wall right now: the rows `scrollNow` has on the glass,
-// plus one row above and below. That band is the whole of the wall's ambition
-// — a row outside it is not drawn, not tapped and not fetched, which is what
-// a wall over forty thousand photographs costs a few kilobytes instead of
-// forty thousand. The slack row either side is fetched, though not drawn,
-// so a wall mid-flick scrolls into copies already on hand rather than black
-// tiles that have only just been asked for.
+// plus `WALL_SLACK_ROWS` above and below. That band is the whole of the wall's
+// ambition — a row outside it is not drawn, not tapped and not fetched, which
+// is what a wall over forty thousand photographs costs a few kilobytes instead
+// of forty thousand. The slack rows are fetched, though not drawn, so a wall
+// mid-flick scrolls into copies already on hand rather than black tiles that
+// have only just been asked for.
 //
 // Screen coordinates, including the scroll: a cell's `y` is where it is on
 // the glass this instant, which is the same arithmetic a tap is answered with.
@@ -1621,8 +1636,9 @@ function cells() {
   var box = wallBox();
   var y = scrollNow();
   var rows = Math.ceil(list.length / cols);
-  var first = clamp(Math.floor((y - pad - tile) / step), 0, rows - 1);
-  var last = clamp(Math.ceil((y + box - pad) / step), 0, rows - 1);
+  var slack = WALL_SLACK_ROWS - 1;
+  var first = clamp(Math.floor((y - pad - tile) / step) - slack, 0, rows - 1);
+  var last = clamp(Math.ceil((y + box - pad) / step) + slack, 0, rows - 1);
   for (var r = first; r <= last; r++) {
     var top = pad + r * step - y;
     for (var c = 0; c < cols; c++) {
@@ -1661,22 +1677,147 @@ function thumbUrl(name) {
   return '/thumbs/' + parts.join('/');
 }
 
-function askThumb(id) {
-  if (!view.thumbs || thumbAsked[id]) return;
+function cancelThumbRequest(id, dropArrivals) {
+  for (var i = thumbRequests.length - 1; i >= 0; i--) {
+    if (thumbRequests[i].id === id) thumbRequests.splice(i, 1);
+  }
+  if (dropArrivals) {
+    for (var j = thumbArrivals.length - 1; j >= 0; j--) {
+      if (thumbArrivals[j].id === id) thumbArrivals.splice(j, 1);
+    }
+  }
+  delete thumbQueued[id];
+}
+
+function releaseThumbArrival() {
+  if (!thumbArrivals.length) return;
+  var arrival = thumbArrivals.shift();
+  // A rotation, removal, or restart may have invalidated this request.
+  if (arrival.revision !== revisionOf(arrival.id)) return;
+  thumbs.set(arrival.id, arrival.photo);
+  invalidateSheet();
+}
+
+// Start at most one queued Image request when no arrivals are waiting.
+// Visible tiles go first; requests within either group stay FIFO.
+function releaseThumbRequest() {
+  if (!thumbRequests.length) return;
+  var index = 0;
+  for (var i = 0; i < thumbRequests.length; i++) {
+    if (thumbRequests[i].visible) {
+      index = i;
+      break;
+    }
+  }
+  var request = thumbRequests.splice(index, 1)[0];
+  if (thumbQueued[request.id] !== request) return;
+  delete thumbQueued[request.id];
+  if (request.revision !== revisionOf(request.id) || !view.thumbs) {
+    delete thumbAsked[request.id];
+    return;
+  }
+  var id = request.id;
+  var revision = request.revision;
   var name = names[id];
-  if (!name) return;
+  if (!name) {
+    delete thumbAsked[id];
+    return;
+  }
   thumbAsked[id] = true;
-  var revision = revisionOf(id);
   var photo = new Image();
   photo.onload = function () {
     // A rotation or removal may have invalidated this request while the
     // image was in flight. Do not resurrect its old tile afterwards.
     if (revision !== revisionOf(id)) return;
-    thumbs.set(id, photo);
-    invalidateSheet();
+    thumbArrivals.push({ id: id, photo: photo, revision: revision });
     requestPaint();
   };
   photo.src = thumbUrl(name);
+}
+
+// Keep queued and loaded-but-not-drawn work attached to the wall's current
+// band. A request that has already started cannot be unsent, but its arrival
+// can still be discarded here if the wall has moved on.
+function pruneThumbRequests() {
+  if (!thumbRequests.length && !thumbArrivals.length) return;
+  var wanted = {};
+  var onGlass = {};
+  var list = cells();
+  for (var i = 0; i < list.length; i++) {
+    var cell = list[i];
+    wanted[cell.id] = true;
+    if (cell.y < wallBox() && cell.y + cell.h > 0) onGlass[cell.id] = true;
+  }
+  var stale = {};
+  for (var j = thumbRequests.length - 1; j >= 0; j--) {
+    var request = thumbRequests[j];
+    if (!wanted[request.id]) {
+      stale[request.id] = request.id;
+    } else if (thumbQueued[request.id] === request) {
+      request.visible = !!onGlass[request.id];
+    }
+  }
+  for (var k = thumbArrivals.length - 1; k >= 0; k--) {
+    var arrival = thumbArrivals[k];
+    if (!wanted[arrival.id]) stale[arrival.id] = arrival.id;
+  }
+  var changed = false;
+  for (var id in stale) {
+    cancelThumbRequest(stale[id], true);
+    delete thumbAsked[stale[id]];
+    changed = true;
+  }
+  if (changed) invalidateSheet();
+}
+
+// Pace both sides of thumbnail loading. Creating several Image objects in
+// one paint can cost more than drawing them, so start one request per frame
+// when there are no arrivals. Release one arrival per frame while the wall
+// is up; outside it, drain and trim arrivals and cancel unsent requests
+// without asking for more frames.
+function releaseThumbs() {
+  if (browsing()) pruneThumbRequests();
+  if (!browsing()) {
+    var hadArrivals = thumbArrivals.length > 0;
+    var hadRequests = thumbRequests.length > 0;
+    while (thumbArrivals.length) releaseThumbArrival();
+    while (thumbRequests.length) {
+      var request = thumbRequests.shift();
+      if (thumbQueued[request.id] === request) {
+        delete thumbQueued[request.id];
+        delete thumbAsked[request.id];
+      }
+    }
+    // A late arrival must not leave a wall-sized cache behind after the wall
+    // has closed. trim() also covers copies committed before the close.
+    var trimmed = trim();
+    if (hadArrivals || hadRequests || trimmed) invalidateSheet();
+  } else if (thumbArrivals.length) {
+    releaseThumbArrival();
+  } else if (thumbRequests.length) {
+    releaseThumbRequest();
+  }
+  if (thumbArrivals.length || thumbRequests.length) requestPaint();
+}
+
+function askThumb(id, visible) {
+  if (!view.thumbs) return;
+  if (thumbQueued[id]) {
+    if (visible !== undefined) thumbQueued[id].visible = visible;
+    return;
+  }
+  if (thumbAsked[id]) return;
+  var name = names[id];
+  if (!name) return;
+  var request = {
+    id: id,
+    revision: revisionOf(id),
+    visible: visible !== false,
+  };
+  thumbQueued[id] = request;
+  thumbAsked[id] = true;
+  thumbRequests.push(request);
+  requestPaint();
 }
 
 // The optional wall cached into one canvas the size of the glass. Baking is
@@ -1707,8 +1848,10 @@ function flushSheet(context) {
 function drawSheet(context, fullId) {
   context.fillStyle = '#000000';
   context.fillRect(0, 0, W, H);
+  var box = wallBox();
   for (var i = 0; i < sheetCells.length; i++) {
     var cell = sheetCells[i];
+    var visible = cell.y < box && cell.y + cell.h > 0;
     // The small copy if there is one and the held photo otherwise. `fullId`
     // is the one tile allowed to prefer its full-size bitmap for a handoff.
     // Asking only when there is nothing to draw keeps the wire quiet: the
@@ -1717,12 +1860,12 @@ function drawSheet(context, fullId) {
     var frame = (cell.id === fullId ? cache.get(cell.id) : null) ||
       thumbs.get(cell.id) || cache.get(cell.id);
     if (!frame) {
-      askThumb(cell.id);
+      askThumb(cell.id, visible);
       continue;
     }
     // A slack row is wholly off the glass, so drawing it would only pay for
     // blits the canvas clips away. Its copy was asked for above if needed.
-    if (cell.y >= wallBox() || cell.y + cell.h <= 0) continue;
+    if (!visible) continue;
     context.fillStyle = '#000000';
     context.fillRect(cell.x, cell.y, cell.w, cell.h);
     var r = fitRect(frame, cell.x, cell.y, cell.w, cell.h);
@@ -2251,7 +2394,7 @@ function distance(a, b) {
 // side of the one on the glass and nothing else. A small copy is wanted for
 // whatever the wall has on screen — and a wall over the whole library has on
 // screen exactly the photos the slideshow's window has no reason to be near.
-// The row of slack either end of `cells()` is what stops a scroll dropping a
+// The slack rows either end of `cells()` are what stop a scroll dropping a
 // copy on the frame after the one that asked for it. Once the wall is closed
 // neither shape is wanted beyond the window, and the copies along with the
 // bitmaps: which is what keeps both of them the size of a wall rather than the
@@ -2282,8 +2425,11 @@ function trim(wallCells) {
     // Its EXIF came in with its bytes, so it goes out with them too.
     metas.delete(doomed[i]);
     thumbs.delete(doomed[i]);
+    cancelThumbRequest(doomed[i], true);
     delete thumbAsked[doomed[i]];
   }
+  // The closed-wall path uses this to invalidate a cached sheet if needed.
+  return doomed.length > 0;
 }
 
 // ---------------------------------------------------------------
@@ -2336,6 +2482,9 @@ function onWelcome(msg) {
     cache.clear();
     metas.clear();
     thumbs.clear();
+    thumbArrivals = [];
+    thumbRequests = [];
+    thumbQueued = {};
     epoch += 1;
     revisions = {};
     refreshOrientation = {};
@@ -2386,6 +2535,8 @@ function onRemoved(id) {
   cache.delete(id);
   metas.delete(id);
   revisions[id] = (revisions[id] || 0) + 1;
+  cancelThumbRequest(id);
+  delete thumbAsked[id];
   delete refreshOrientation[id];
   delete names[id];
   delete asked[id];
@@ -2419,18 +2570,16 @@ function onThumb(id) {
   // its sheet invalidated; repainting for the whole library makes a large
   // first pass compete with search responses.
   if (!thumbAsked[id]) return;
+  // If the request is still queued, cancel it so the next paint can ask
+  // again now that the server says the copy exists. An in-flight request
+  // has no queue entry and is left alone.
+  cancelThumbRequest(id);
   delete thumbAsked[id];
-  // Only worth the work while the wall is what is on the glass. A slideshow
-  // will ask again on its own the next time the wall opens, and repainting a
-  // photograph somebody is looking at in order to fill a tile they cannot see
-  // is the wrong thing to spend a frame on.
-  //
-  // Marking invalidates the cached sheet and asks for a paint. A settled wall
-  // draws directly; a transition that needs the cached sheet will rebake it.
-  if (browsing()) {
-    invalidateSheet();
-    requestPaint();
-  }
+  // Clearing the latch can make a cached black tile stale even while the
+  // wall is closed. Mark it dirty without painting the photograph view; the
+  // next wall opening will bake again and ask for the copy.
+  invalidateSheet();
+  if (browsing()) requestPaint();
 }
 
 function onMessage(text) {
@@ -2887,6 +3036,7 @@ function onRotated(id, orientation) {
   // orientation. Keep the old full-size bitmap visible until its replacement
   // arrives, but force a want even though that bitmap is still cached.
   revisions[id] = (revisions[id] || 0) + 1;
+  cancelThumbRequest(id);
   refreshOrientation[id] = orientation;
   thumbs.delete(id);
   delete thumbAsked[id];

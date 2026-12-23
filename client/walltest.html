@@ -101,6 +101,9 @@
     var fail = 0;
     var lines = [];
     var logBox = document.getElementById('log');
+    // Independent of the viewer's constant, so a runaway prefetch band cannot
+    // simply redefine the expectation and make this test pass.
+    var SLACK_ROWS = 2;
 
     // Written as it goes rather than once at the end, so a page that throws
     // part-way down still shows how far it got — on the display, and under
@@ -213,6 +216,10 @@
       sheet = null;
       sheetCells = [];
       sheetDirty = true;
+      thumbArrivals = [];
+      thumbRequests = [];
+      thumbQueued = {};
+      queued = false;
     }
 
     function glass(w, h) {
@@ -540,11 +547,13 @@
 
     // A wall over a big library has to cost the same however far it is
     // scrolled: a handful of cells, never the whole order. The band is the
-    // rows on the glass plus one slack row either side, fetched so the next
-    // row is already on hand when the scroll reaches it. At the ends of the
-    // library the slack row clamps away, and there is no row beyond the last.
+    // rows on the glass plus `SLACK_ROWS` either side, fetched so incoming
+    // rows are already on hand when the scroll reaches them. At the ends of
+    // the library the slack rows clamp away.
     (function () {
       var bad = [];
+      check('the wall uses two rows of thumbnail lead time',
+        WALL_SLACK_ROWS, SLACK_ROWS);
       glass(1024, 768);
       reset(4000, 0);
       var max = wallMax();
@@ -552,29 +561,43 @@
       for (var s = 0; s < stops.length; s++) {
         wallScroll = stops[s];
         var list = cells();
-        if (list.length > wallCols() * 6) bad.push(stops[s] + ': ' + list.length);
-        var above = 0, below = 0, aboveY = null, belowY = null;
+        if (list.length > wallCols() * (4 + 2 * SLACK_ROWS)) {
+          bad.push(stops[s] + ': ' + list.length);
+        }
+        var above = 0, below = 0, aboveY = [], belowY = [];
         for (var i = 0; i < list.length; i++) {
           var c = list[i];
           if (c.id === undefined) bad.push('a cell with no photo');
           if (c.y + c.h <= 0) {
-            if (aboveY !== null && aboveY !== c.y) bad.push(stops[s] + ': two slack rows above');
-            aboveY = c.y;
+            if (aboveY.indexOf(c.y) === -1) {
+              aboveY.push(c.y);
+              if (aboveY.length > SLACK_ROWS) {
+                bad.push(stops[s] + ': too many slack rows above');
+              }
+            }
             above += 1;
           } else if (c.y >= wallBox()) {
-            if (belowY !== null && belowY !== c.y) bad.push(stops[s] + ': two slack rows below');
-            belowY = c.y;
+            if (belowY.indexOf(c.y) === -1) {
+              belowY.push(c.y);
+              if (belowY.length > SLACK_ROWS) {
+                bad.push(stops[s] + ': too many slack rows below');
+              }
+            }
             below += 1;
           }
         }
         if (s === 1 || s === 2) {
-          if (above !== wallCols()) bad.push(stops[s] + ': no slack row above');
-          if (below !== wallCols()) bad.push(stops[s] + ': no slack row below');
+          if (above !== SLACK_ROWS * wallCols()) {
+            bad.push(stops[s] + ': missing slack rows above');
+          }
+          if (below !== SLACK_ROWS * wallCols()) {
+            bad.push(stops[s] + ': missing slack rows below');
+          }
         }
         if (s === 0 && above !== 0) bad.push('a slack row above the first row');
         if (s === stops.length - 1 && below !== 0) bad.push('a slack row below the last row');
       }
-      same('a wall of four thousand fetches a screenful and a slack row either side', bad, []);
+      same('a wall of four thousand fetches a bounded slack band', bad, []);
     })();
 
     // The rows are the order, in order, from the first photo to the last — no
@@ -1054,11 +1077,11 @@
       check('a coast walks most of a four-hundred-photo library',
         howMany > 200, true);
       check('and fills the tiles it walks past', worst >= wallCols(), true);
-      // The band is six rows at most — four on the glass, one slack row
-      // either side — plus the slideshow's own window, which keeps its
-      // copies beside the wall for as long as they are near it.
+      // The band is four rows on the glass plus `SLACK_ROWS` either
+      // side, plus the slideshow's own window, which keeps its copies beside
+      // the wall for as long as they are near it.
       check('while holding a wall of copies, not a library of them',
-        worst <= wallCols() * 6 + KEEP * 2 + 2, true);
+        worst <= wallCols() * (4 + 2 * SLACK_ROWS) + KEEP * 2 + 2, true);
       wallScroll = 0;
     })();
 
@@ -1093,9 +1116,123 @@
       check('so the wall asks for it again', thumbAsked[cell.id], true);
     })();
 
+    // A burst of image onload events must not become one paint that draws
+    // every new bitmap. The paint is stubbed here so this tests scheduling,
+    // not the wall's geometry; step() is the frame boundary in the viewer.
+    (function () {
+      reset(20, 0);
+      zoom = 1;
+      var realPaint = paint;
+      paint = function () {};
+      thumbArrivals = [
+        { id: 0, photo: frame(20, 20), revision: revisionOf(0) },
+        { id: 1, photo: frame(20, 20), revision: revisionOf(1) },
+      ];
+      step();
+      check('one new thumbnail is released per frame', thumbs.has(0), true);
+      check('the next arrival waits for the next frame', thumbs.has(1), false);
+      step();
+      check('the next frame releases the next thumbnail', thumbs.has(1), true);
+      thumbArrivals = [
+        { id: 2, photo: frame(20, 20), revision: 'stale' },
+      ];
+      step();
+      check('a stale arrival is not resurrected', thumbs.has(2), false);
+      zoom = 0;
+      thumbArrivals = [
+        { id: 3, photo: frame(20, 20), revision: revisionOf(3) },
+        { id: 4, photo: frame(20, 20), revision: revisionOf(4) },
+      ];
+      step();
+      check('a closed wall drains and trims its arrivals', thumbs.size, 3);
+      check('and drops copies outside the slideshow window', thumbs.has(4), false);
+      check('and does not queue another paint', queued, false);
+      paint = realPaint;
+    })();
+
+    // Request creation is the other half of the burst: a bake may discover
+    // a whole band of missing copies, but only one Image may start per frame.
+    (function () {
+      glass(400, 300);
+      reset(20, 0);
+      view.thumbs = true;
+      zoom = 1;
+      var realPaint = paint;
+      var realImage = window.Image;
+      paint = function () {};
+      window.Image = function () { this.src = ''; };
+      bake();
+      var requestCount = thumbRequests.length;
+      check('a bake queues thumbnail requests', requestCount > 1, true);
+      step();
+      check('only one queued request starts per frame',
+        thumbRequests.length, requestCount - 1);
+      paint = realPaint;
+      window.Image = realImage;
+    })();
+
+    // Requests already queued for an old scroll position must not leak into
+    // the new band, and their visibility priority must be refreshed.
+    (function () {
+      glass(400, 300);
+      reset(200, 0);
+      view.thumbs = true;
+      zoom = 1;
+      var realPaint = paint;
+      var realImage = window.Image;
+      paint = function () {};
+      window.Image = function () { this.src = ''; };
+      bake();
+      var before = thumbRequests.length;
+      check('a bake queues work for the old band', before > 0, true);
+      wallScroll = wallMax();
+      step();
+      var wanted = {};
+      var onGlass = {};
+      var currentCells = cells();
+      for (var i = 0; i < currentCells.length; i++) {
+        var cell = currentCells[i];
+        wanted[cell.id] = true;
+        if (cell.y < wallBox() && cell.y + cell.h > 0) onGlass[cell.id] = true;
+      }
+      var bad = [];
+      for (var j = 0; j < thumbRequests.length; j++) {
+        var request = thumbRequests[j];
+        if (!wanted[request.id]) bad.push('request ' + request.id + ' is outside the band');
+        if (request.visible !== !!onGlass[request.id]) {
+          bad.push('request ' + request.id + ' has stale visibility');
+        }
+      }
+      same('scrolling prunes old requests and refreshes visibility', bad, []);
+      paint = realPaint;
+      window.Image = realImage;
+    })();
+
+    // The last close frame must not start more thumbnail work. Cancelling the
+    // queued work must also dirty the cached sheet for the next opening.
+    (function () {
+      glass(400, 300);
+      reset(20, 0);
+      view.thumbs = true;
+      zoom = 1;
+      var realPaint = paint;
+      var realImage = window.Image;
+      var created = 0;
+      paint = function () {};
+      window.Image = function () { created += 1; this.src = ''; };
+      bake();
+      zooming = { from: 1, to: 0, at: now() - 1000, ms: 1 };
+      step();
+      check('the closing frame does not start another thumbnail', created, 0);
+      check('and the wall is back on the photo', zoom, 0);
+      check('cancelling on close invalidates the cached sheet', sheetDirty, true);
+      paint = realPaint;
+      window.Image = realImage;
+    })();
+
     // The slack rows are not drawn, but they are fetched: a bake at the top
-    // of the wall asks for the row below the glass, and a bake partway down
-    // asks for the row above it, so scrolling into them finds the copies
+    // of the wall asks for the rows below the glass, and a bake partway down
+    // asks for the rows above it, so scrolling into them finds the copies
     // already on hand.
     (function () {
       glass(1024, 768);
@@ -1103,14 +1240,16 @@
       view.thumbs = true;
       bake();
       var below = sheetCells.filter(function (c) { return c.y >= wallBox(); });
-      check('the row below the glass is fetched', below.length, wallCols());
+      check('the rows below the glass are fetched', below.length,
+        SLACK_ROWS * wallCols());
       check('and every copy in it is asked for',
         below.every(function (c) { return !!thumbAsked[c.id]; }), true);
       wallScroll = wallStep() * 10;
       invalidateSheet();
       bake();
       var above = sheetCells.filter(function (c) { return c.y + c.h <= 0; });
-      check('the row above the glass is fetched', above.length, wallCols());
+      check('the rows above the glass are fetched', above.length,
+        SLACK_ROWS * wallCols());
       check('and every copy in it is asked for',
         above.every(function (c) { return !!thumbAsked[c.id]; }), true);
       wallScroll = 0;
@@ -1135,14 +1274,17 @@
       );
     })();
 
-    // And a slideshow does not get out of the way for a tile nobody can see.
+    // A closed wall is marked dirty so reopening cannot reuse a black tile,
+    // but it does not schedule a paint for the photograph view.
     reset(20, 3);
     view.thumbs = true;
     zoom = 0;
     bake();
     sheetDirty = false;
+    queued = false;
     onThumb(cells()[0].id);
-    check('a closed wall is not rebaked for one copy', sheetDirty, false);
+    check('a closed wall is marked for rebaking', sheetDirty, true);
+    check('but does not queue a repaint', queued, false);
 
     // ---------------------------------------------------------
     // The cells, and what a tap lands on
@@ -1152,22 +1294,30 @@
     // may overlap or a tap could answer for the wrong photo. Rows are cut by
     // the strip rather than stopping at it — the wall scrolls under it — so a
     // cell may run past the box, and only the part the strip covers is hidden.
-    // The slack row either side is wholly off the glass, which is the point
-    // of it, so vertical position is only checked to keep it to one row.
+    // The slack rows either side are wholly off the glass, which is the point
+    // of them, so vertical position is only checked to keep the band bounded.
     function checkCells(name) {
       var bad = [];
-      var aboveY = null, belowY = null;
+      var aboveY = [], belowY = [];
       for (var i = 0; i < sheetCells.length; i++) {
         var c = sheetCells[i];
         if (c.w <= 0 || c.h <= 0) bad.push('cell ' + i + ' is empty');
         if (c.x < 0) bad.push('cell ' + i + ' off the left');
         if (c.x + c.w > W + 1e-9) bad.push('cell ' + i + ' off the right');
         if (c.y + c.h <= 0) {
-          if (aboveY !== null && aboveY !== c.y) bad.push('two slack rows above');
-          aboveY = c.y;
+          if (aboveY.indexOf(c.y) === -1) {
+            aboveY.push(c.y);
+            if (aboveY.length > SLACK_ROWS) {
+              bad.push('too many slack rows above');
+            }
+          }
         } else if (c.y >= wallBox()) {
-          if (belowY !== null && belowY !== c.y) bad.push('two slack rows below');
-          belowY = c.y;
+          if (belowY.indexOf(c.y) === -1) {
+            belowY.push(c.y);
+            if (belowY.length > SLACK_ROWS) {
+              bad.push('too many slack rows below');
+            }
+          }
         }
         for (var j = i + 1; j < sheetCells.length; j++) {
           var d = sheetCells[j];
