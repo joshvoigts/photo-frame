@@ -1653,6 +1653,13 @@
     same('whitespace-only phrases disappear',
       queryTerms('"   "'), []);
     reset(20, 10);
+    // EXIF is for the info plate, not the local filename preview.
+    metas.set(7, [{ label: 'Caption', value: 'caption' }]);
+    query = 'caption';
+    searchMatches = localMatches(query);
+    same('loaded EXIF captions do not create local matches', wallOrder(), []);
+    metas.clear();
+
     query = nameOf(7);
     searchMatches = localMatches(query);
     same('a name search leaves only its photo on the wall', wallOrder(), [7]);

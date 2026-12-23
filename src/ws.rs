@@ -7,6 +7,7 @@ use crate::thumb::{self, Demand};
 use futures_channel::mpsc::{unbounded, UnboundedSender};
 use futures_util::{future, pin_mut, StreamExt};
 use std::{
+  collections::HashMap,
   io::{self, ErrorKind},
   path::{Path, PathBuf},
   sync::{Arc, LazyLock},
@@ -320,9 +321,9 @@ fn spawn_search_worker(
       }
       let result = task::spawn_blocking(move || {
         // Keep the permit in the blocking task, so it is held for the whole
-        // scan and released even if the task unwinds.
+        // database query and search and released even if the task unwinds.
         let _permit = permit;
-        let ids = match collect_db {
+        let captions = match collect_db {
           Some(path) => {
             // photo-collect can record either the directory-entry spelling or
             // its canonical target, depending on how the row was written.
@@ -334,22 +335,21 @@ fn spawn_search_worker(
               }
             }
             match crate::db::captions(&path, &paths) {
-              Ok(captions) => crate::search::find_with_captions(
-                &photos, &request.q, &captions,
-              ),
+              Ok(captions) => captions,
               Err(err) => {
-                // Do not turn a database problem into another full EXIF scan.
-                // Filename results still give the display a useful answer.
+                // Caption search requires the database. If it cannot be read,
+                // an empty map leaves filename results as the fallback.
                 eprintln!(
                   "could not read caption database {}: {err}",
                   path.display()
                 );
-                crate::search::find_names(&photos, &request.q)
+                HashMap::new()
               }
             }
           }
-          None => crate::search::find(&photos, &request.q),
+          None => HashMap::new(),
         };
+        let ids = crate::search::find(&photos, &request.q, &captions);
         (request.q, ids)
       })
       .await;

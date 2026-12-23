@@ -34,9 +34,9 @@ pub struct Photo {
 
 /// One photo in a search snapshot. The paths are cloned only when a search
 /// is requested; the blocking search task then owns this snapshot and never
-/// holds the gallery lock while reading a file. `path` is used for EXIF reads
-/// and as photo-collect's directory-entry spelling; `canonical_path` is an
-/// alternate caption key for symlinked photos.
+/// holds the gallery lock while reading the caption database. `path` is
+/// photo-collect's directory-entry spelling; `canonical_path` is an alternate
+/// caption key for symlinked photos.
 pub struct SearchPhoto {
   pub id: u32,
   pub path: PathBuf,

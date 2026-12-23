@@ -407,24 +407,11 @@ function queryTerms(text) {
   return out;
 }
 
-// The text a photo can be found by locally. The server also searches the
-// captions in files that have not been opened; the loaded EXIF lines make the
-// first keystrokes useful before that response arrives.
-function searchableText(id) {
-  var text = names[id] || '';
-  var meta = metas.get(id);
-  if (meta) {
-    for (var i = 0; i < meta.length; i++) {
-      if (meta[i].label === 'Caption' || meta[i].label === 'Description') {
-        text += '\n' + meta[i].value;
-      }
-    }
-  }
-  return text;
-}
-
+// Local matches are filenames only. The server adds database captions to its
+// complete answer when PHOTO_COLLECT_DB is configured; EXIF metadata belongs
+// to the info plate, not to this preview.
 function matchesQuery(id, terms) {
-  var text = searchableText(id).toLowerCase();
+  var text = (names[id] || '').toLowerCase();
   for (var i = 0; i < terms.length; i++) {
     if (text.indexOf(terms[i]) < 0) return false;
   }
@@ -550,9 +537,9 @@ function onSortChange() {
   setSort(next);
 }
 
-// Search is a wall-only view over the same sorted ids. Keep the local name /
-// loaded-caption matches while the server scans the rest, then replace them
-// with its complete answer when it arrives.
+// Search is a wall-only view over the same sorted ids. Keep the local name
+// matches while the server produces its complete answer, then replace them
+// with that answer when it arrives.
 function setSearchPending(pending) {
   if (searchPending === pending) return;
   searchPending = pending;
@@ -577,9 +564,9 @@ function searchChanged() {
     return;
   }
   setSearchPending(true);
-  // Filename and already-loaded-caption matches are immediate. Wait briefly
-  // before reading every file's header, so a typing burst is one scan rather
-  // than one scan per keystroke.
+  // Filename matches are immediate. Wait briefly before asking the server for
+  // its complete answer, so a typing burst produces one request rather than
+  // one request per keystroke.
   searchTimer = setTimeout(function () {
     searchTimer = null;
     if (!queryTerms(query).length) {

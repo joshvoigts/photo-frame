@@ -1,5 +1,5 @@
 //! The EXIF tag the thumbnail path reads: `Orientation`.
-//! Caption search lives in `search.rs`, which uses the EXIF reader directly.
+//! Server caption search uses photo-collect's optional database, not EXIF metadata.
 //!
 //! ## What the tag is
 //!

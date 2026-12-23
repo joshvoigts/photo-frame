@@ -52,7 +52,7 @@ pub struct Config {
   /// setting it pins the order.
   pub seed: Option<u64>,
   /// Optional photo-collect SQLite database, opened read-only for captions.
-  /// Unset keeps the frame's filename and EXIF search independent of it.
+  /// Unset makes searches filename-only.
   pub collect_db: Option<PathBuf>,
 }
 

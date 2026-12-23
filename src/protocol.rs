@@ -122,7 +122,7 @@ pub enum ClientMsg {
   /// EXIF orientation. Pixels are not decoded or re-encoded.
   #[serde(rename = "rotate")]
   Rotate { id: u32 },
-  /// Find photos whose names or EXIF captions contain every word in
+  /// Find photos whose names or database captions contain every word in
   /// `q`. The client supplies a generation to order concurrent requests.
   #[serde(rename = "search")]
   Search { q: String, generation: u64 },

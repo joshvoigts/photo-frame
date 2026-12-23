@@ -7,11 +7,11 @@
 // the real orientation in the frame header. The remaining EXIF block is read
 // here, out of the same bytes handed to the decoder — no pixel is touched. The
 // header value is used for rendering and to keep the info plate's Orientation
-// line truthful. The separate tile-search path reads bounded headers for
-// captions; it never needs to send those bytes through the slideshow.
+// line truthful. The info plate also reads caption and provenance fields from
+// this block; tile-view search is handled by the server.
 //
-// Two jobs live in that block. The camera tags are most of the plate, and
-// `UserComment` carries a photo-collect packet: `key=value` lines with the
+// The camera tags are most of the plate, and `UserComment` carries a
+// photo-collect packet: `key=value` lines with the
 // caption, the model's probabilities, the source's format and pixels, and the
 // path it came from. The plate shows the caption, what the photo was called
 // and where it came from; the packet section below says what is left unread,
