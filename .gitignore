@@ -3,3 +3,4 @@
 rcargo.toml
 TODO.md
 node_modules/
+.pnpm-store

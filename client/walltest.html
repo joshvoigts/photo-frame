@@ -65,10 +65,10 @@
   // Three things are switched off before `viewer.js` loads, and each one is a
   // test result rather than a convenience.
   //
-  // No animation frames and no half-second clock: `paint` rebakes a dirty wall
-  // and clears the flag, so a frame landing between two assertions would
-  // quietly settle the very thing the next one asks about. Every paint here is
-  // called by hand.
+  // No animation frames and no half-second clock: painting can rebake a
+  // cached sheet or draw a settled wall directly, so a frame landing between
+  // two assertions would change the state the next one asks about. Every
+  // paint here is called by hand.
   //
   // No socket: this page tests the wall, not the wire, and a `send` that
   // answers false is what keeps `prefetch` from marking photos as in flight
@@ -125,8 +125,9 @@
 
     // For a number read off an animation in flight, where the frame the clock
     // is on at the instant of the reading is not the one it started on.
-    function nearly(name, got, want) {
-      if (Math.abs(got - want) < 0.01) {
+    function nearly(name, got, want, epsilon) {
+      epsilon = epsilon || 0.01;
+      if (Math.abs(got - want) < epsilon) {
         pass += 1;
         note('ok    ' + name);
         return;
@@ -134,7 +135,7 @@
       fail += 1;
       note('FAIL  ' + name, true);
       note('  got:  ' + got, true);
-      note('  want: ' + want + ' \u00b1 0.01', true);
+      note('  want: ' + want + ' \u00b1 ' + epsilon, true);
     }
 
     function same(name, got, want) {
@@ -735,12 +736,14 @@
     wallGlide = { from: 10, to: 900, at: now() - 100, ms: 1000 };
     var mid = scrollNow();
     catchScroll();
-    nearly('a caught coast stops where it was', wallScroll, mid);
+    // The coast keeps moving between the two clock reads, so allow a few
+    // pixels for the time catchScroll takes rather than testing its speed.
+    nearly('a caught coast stops where it was', wallScroll, mid, 5);
     check('and stops being a coast', wallGlide, null);
 
     // The wall is a picture of a place in the library, so a wall that has been
-    // scrolled has to be repainted: a sheet baked at the top and blitted at the
-    // bottom is the same photos in the wrong rows.
+    // scrolled has to be repainted. A dirty settled wall is drawn directly;
+    // a pinch still waits for a cached sheet rather than rebaking mid-gesture.
     reset(200, 0);
     zoom = 1;
     bake();
@@ -752,7 +755,7 @@
     check('a bake still waits for the fingers to leave', sheetDirty, true);
     pinch = null;
     paint();
-    check('and runs the moment they do', sheetDirty, false);
+    check('a dirty settled wall draws directly without rebaking', sheetDirty, true);
     // `cells()[0]` is the slack row above the glass, so the first row that
     // is actually on it is the first one whose bottom edge is past 0.
     var firstOnGlass = null;
@@ -843,12 +846,9 @@
     // When the baked wall is allowed to be repainted
     // ---------------------------------------------------------
 
-    // The wall is a screenful of blits, spent once when the second finger
-    // lands, and repainted on the first frame with nothing pinching it. Both
-    // halves of that matter: rebaking mid-pinch is the frame cost the design
-    // exists to avoid, and never rebaking is a wall of the wrong photos — the
-    // wrong *place*, now, since a scrolled wall is a picture of somewhere in
-    // the library.
+    // A cached sheet is spent once when the second finger lands. Rebaking
+    // mid-pinch is the frame cost the design exists to avoid; a dirty settled
+    // wall instead draws directly and leaves that sheet invalid for later.
     glass(1024, 768);
     reset(20, 10);
     bake();
@@ -861,7 +861,67 @@
     pinch = null;
     zoom = 1;
     paint();
-    check('and runs on the first still frame', sheetDirty, false);
+    check('a still dirty wall draws directly too', sheetDirty, true);
+
+    // An offscreen sheet can have queued draws when drawWall blits it during
+    // a transition. The one-pixel read flushes that cached sheet; direct
+    // scroll frames do not use this path. It is not a pixel assertion.
+    (function () {
+      glass(1024, 768);
+      reset(20, 10);
+      bake();
+      var sg = sheet.getContext('2d');
+      var reads = 0;
+      var realRead = sg.getImageData;
+      sg.getImageData = function () {
+        reads += 1;
+        return realRead.apply(this, arguments);
+      };
+      bake();
+      sg.getImageData = realRead;
+      check('a baked wall is flushed before it is blitted', reads, 1);
+    })();
+
+    // A dirty settled wall must not pay for the offscreen flush on every
+    // wheel or touch frame. Draw its tiles to the visible canvas instead and
+    // leave the cached sheet invalid for the next pinch or handoff.
+    (function () {
+      glass(1024, 768);
+      reset(20, 10);
+      holdFrames(ids(20));
+      zoom = 1;
+      bake();
+      invalidateSheet();
+      var sg = sheet.getContext('2d');
+      var reads = 0;
+      var visibleDraws = 0;
+      var drewSheet = false;
+      var realSheetRead = sg.getImageData;
+      var realVisibleRead = g.getImageData;
+      var realVisibleDraw = g.drawImage;
+      sg.getImageData = function () {
+        reads += 1;
+        return realSheetRead.apply(this, arguments);
+      };
+      g.getImageData = function () {
+        reads += 1;
+        return realVisibleRead.apply(this, arguments);
+      };
+      g.drawImage = function (image) {
+        visibleDraws += 1;
+        if (image === sheet) drewSheet = true;
+        return realVisibleDraw.apply(this, arguments);
+      };
+      paint();
+      sg.getImageData = realSheetRead;
+      g.getImageData = realVisibleRead;
+      g.drawImage = realVisibleDraw;
+      check('a direct wall frame does not read back either canvas', reads, 0);
+      check('a direct wall frame draws tiles to the visible canvas',
+        visibleDraws > 0, true);
+      check('a direct wall frame does not blit the cached sheet', drewSheet, false);
+      check('direct drawing leaves the cached sheet invalid', sheetDirty, true);
+    })();
 
     // A wall coasting up the library is repainted every frame of itself, on
     // nothing but the fact that it is moving. Waiting for a flag set once at
@@ -1460,6 +1520,70 @@
       check('a successful retry caches the photo', cache.has(cell.id), true);
       decodePhoto = oldDecode;
       socket = previousSocket;
+    })();
+
+    // A settled wall may have been drawn directly since the last cached bake.
+    // Closing must refresh that stale sheet before the zoom animation starts,
+    // while still preferring the current full photo for its cell.
+    (function () {
+      glass(1024, 768);
+      reset(200, 15);
+      holdFrames(ids(200));
+      zoom = 1;
+      wallScroll = 0;
+      bake();
+      wallScroll = wallStep() * 5;
+      invalidateSheet();
+      closeWall();
+      check('closing a stale direct-drawn wall refreshes its sheet',
+        sheetDirty, false);
+      check('the refreshed sheet contains the current photo cell',
+        cellOf(15) !== null, true);
+      check('the close animation still starts', zooming.to, 0);
+    })();
+
+    // Catching no scroll must not dirty a clean sheet: a tile handoff may
+    // already have updated it, and closing should reuse it.
+    (function () {
+      glass(1024, 768);
+      reset(20, 0);
+      holdFrames(ids(20));
+      zoom = 1;
+      bake();
+      var sheetContext = sheet.getContext('2d');
+      var realDraw = sheetContext.drawImage;
+      var draws = 0;
+      sheetContext.drawImage = function () { draws += 1; };
+      closeWall();
+      sheetContext.drawImage = realDraw;
+      check('closing a clean settled wall keeps the sheet clean',
+        sheetDirty, false);
+      check('closing a clean settled wall does not rebake it', draws, 0);
+      check('the clean close still starts', zooming.to, 0);
+    })();
+
+    // Catching a coast can invalidate even a sheet that was marked clean;
+    // closing must bake at the caught position before starting the animation.
+    (function () {
+      glass(1024, 768);
+      reset(200, 15);
+      holdFrames(ids(200));
+      zoom = 1;
+      wallScroll = 0;
+      bake();
+      wallGlide = {
+        from: 0,
+        to: wallStep() * 5,
+        at: now() - 500,
+        ms: 1000,
+      };
+      sheetDirty = false;
+      closeWall();
+      check('closing a caught coast refreshes the sheet', sheetDirty, false);
+      check('the caught coast is stopped', wallGlide, null);
+      same('the refreshed sheet uses the caught position',
+        JSON.stringify(sheetCells), JSON.stringify(cells()));
+      check('the caught close still starts', zooming.to, 0);
     })();
 
     // A touch that began while the wall was closing must not choose a cell

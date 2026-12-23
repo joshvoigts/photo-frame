@@ -313,14 +313,15 @@ var zooming = null;
 // A tile choice whose full-size bitmap has not arrived yet. The wall stays
 // settled while this is non-null; the arrival closes over the full image.
 var pendingOpen = null;
-// The wall baked into one canvas the size of the glass, and whether what is
-// in it is still true. Baked rather than drawn per frame for the reason
-// `scaleFor` exists: see `bake`.
+// The optional cached wall, used for pinch and zoom transitions, and whether
+// that cached copy is still current. A dirty or moving settled wall draws
+// directly to the visible canvas; `sheetDirty` stays set until a transition
+// needs a fresh cached copy. See `bake` and `useDirectWall`.
 var sheet = null;
 var sheetDirty = true;
-// The cells the sheet was baked into, kept so a tap can be answered with the
-// same arithmetic that drew them, and so `drawZoom` can find the cell a photo
-// is riding into.
+// The cells most recently laid out for the cached sheet or the visible wall,
+// kept so a tap can be answered with the same arithmetic that drew them, and
+// so `drawZoom` can find the cell a photo is riding into.
 var sheetCells = [];
 // How far up the wall has been scrolled, in CSS pixels, and how far it is
 // allowed to go. Zero is the first row. Like `zoom`, this is only ever one
@@ -543,8 +544,8 @@ function onSortChange() {
 function setSearchPending(pending) {
   if (searchPending === pending) return;
   searchPending = pending;
-  // The empty-wall message is baked into the sheet, so a pending-state change
-  // must invalidate it even when no photo or query changed.
+  // The empty-wall message is drawn into the wall, so a pending-state change
+  // must invalidate the cached sheet even when no photo or query changed.
   invalidateSheet();
   requestPaint();
 }
@@ -664,27 +665,20 @@ function paint() {
   if (z === 0) {
     drawPhoto();
   } else {
-    // Rebake with nothing pinching, and not during it: a bake in the middle of
-    // the move it exists to make cheap is the pause you feel. With the fingers
-    // off the glass it is the frame that runs — which is what lets a wall that
-    // has been scrolled repaint, and a thumbnail that arrived late fill the
-    // tile it was asked for. A wall still coasting is rebaked every frame of
-    // itself rather than on the strength of a dirty flag set once at the start.
-    if (!pinch && !zooming && (sheetDirty || scrolling())) {
+    // A settled, dirty or moving wall is drawn straight to the visible canvas.
+    // That keeps WebKit from queuing an offscreen sheet and then making us read
+    // it back on every scroll frame. A clean settled wall can still use its
+    // cached sheet; pinch and zoom transitions always use that sheet instead.
+    var direct = useDirectWall(z);
+    var rebake = !direct && !pinch && !zooming &&
+      (sheetDirty || scrolling());
+    if (rebake) {
       bake();
-      // And it hands back what it stopped looking at, in the same breath as
-      // the frame that decided what that was. Nothing else trims while the
-      // wall is up: the wall holds the slideshow, so the window never moves,
-      // so no full-size photo lands, so the one other `trim` in this file
-      // never runs — and the copy of every tile that ever scrolled past is
-      // held for the rest of the page's life, a decoded bitmap apiece. That
-      // the wall is the thing on the glass is what makes its own rows the
-      // rule: `z` is not 0 and nothing is in flight here, so `browsing()` is
-      // true and `trim` is handed the wall's cells rather than an empty list
-      // that exempts nobody.
-      trim();
+      // Trim against the cells just baked. The wall holds the slideshow, so
+      // its cells are also the rule for which copies to keep.
+      trim(sheetCells);
     }
-    drawWall(z);
+    drawWall(z, direct);
   }
   drawOverlays();
   renderChrome();
@@ -1264,11 +1258,12 @@ function release(dx, vx) {
 // together raises it, spreading them lowers it, and a release past halfway
 // hands it the rest of the way on an ease.
 //
-// The wall is drawn as one canvas, baked once, and the photo the pinch started
-// from rides on top of it between its own cell and the full glass. So the two
-// ends of the animation are the two stills the viewer already knows — a photo,
-// and a wall it is sitting in — and everything in between is one unscaled blit
-// plus one photo moving.
+// During a pinch the wall is cached in one canvas, and the photo the pinch
+// started from rides on top of it between its own cell and the full glass. A
+// dirty settled wall is drawn directly instead. So the two ends of the pinch
+// animation are the two stills the viewer already knows — a photo, and a wall
+// it is sitting in — and everything in between is one unscaled blit plus one
+// photo moving.
 // ---------------------------------------------------------------
 
 // Any part of the pinch, at rest or in flight. Paging and the wall are
@@ -1342,7 +1337,7 @@ function openWall() {
   // would strand the photograph somebody had just been looking at, and leave
   // `drawZoom` with no cell to fly it into.
   showCurrent();
-  if (sheetDirty) bake();
+  if (sheetDirty || !sheet) bake();
   touchedAt = now();
   zoomTo(1);
 }
@@ -1353,10 +1348,14 @@ function openWall() {
 // one that was up when the wall opened, and a tap on the cell it chose.
 function closeWall() {
   hold();
+  // A direct-drawn scroll leaves the cached sheet stale. Catch the scroll
+  // first; catchScroll() only invalidates when catching it can change the
+  // wall, so a clean sheet can still be reused by a tile handoff.
   // A wall closing on a spread stops scrolling where it is: the next time it
   // opens it opens on the same part of the library, and a coast that outlived
   // the wall would be moving a sheet nobody can see.
   catchScroll();
+  if (sheetDirty || !sheet) bake(current());
   zoomTo(0);
 }
 
@@ -1503,6 +1502,8 @@ function catchScroll() {
   // Scrolling, sorting, searching, or closing the wall cancels a deferred
   // tile opening. A later full-image arrival must not close the wall under
   // the person's new gesture.
+  var wasScrolling = !!((tap && tap.drag) || wallGlide !== null);
+  var oldScroll = wallScroll;
   pendingOpen = null;
   if (tap) {
     if (tap.drag) wallScroll = tap.scroll;
@@ -1513,7 +1514,10 @@ function catchScroll() {
     wallGlide = null;
   }
   wallScroll = wallClamp(wallScroll);
-  invalidateSheet();
+  // A stationary tap or a cancelled pending choice does not change the
+  // wall's pixels. A moving gesture can have been drawn directly without
+  // updating the cached sheet, so it always invalidates that sheet.
+  if (wasScrolling || wallScroll !== oldScroll) invalidateSheet();
 }
 
 // Sends the wall to `to`, starting from `from`. `ms` is how long it takes:
@@ -1649,30 +1653,81 @@ function askThumb(id) {
   photo.src = thumbUrl(name);
 }
 
-// The wall baked into one canvas the size of the glass.
+// The optional wall cached into one canvas the size of the glass. Baking is
+// for pinch and zoom transitions: it spends the tile blits once, at rest, so
+// the animation can use one unscaled blit instead of resampling a screenful of
+// photographs on every frame. A dirty or moving settled wall draws directly
+// instead, avoiding an offscreen readback on every scroll frame.
 //
-// Same trade `scaleFor` makes, for the same reason: a pinch is an animation,
-// and an animation may not lay out and resample a screenful of photographs on
-// every frame of itself. Baking spends those blits once, at a moment the glass
-// is at rest, and every frame after costs the one blit `drawWall` makes of a
-// bitmap that is already the size it is being drawn at.
+// Photograph names and the active sort are deliberately not in the sheet: the
+// wall is photographs, and the HTML controls above the strip carry the widgets.
+// A photo whose small copy has not arrived is black until the next paint.
 //
-// It is rebaked whenever the wall is the thing on the glass and nothing is
-// moving it, which is how a thumbnail that arrives late finds its tile: the
-// frame after the one that painted it black. During a pinch it is left alone
-// — the wall is mid-travel, and a bake in the middle of the move it is meant
-// to make cheap is the pause you feel.
-//
-// Photograph names and the active sort are deliberately not in here: the wall
-// is photographs, and the HTML controls above the strip carry the widgets.
-// A photo whose small copy has not arrived is black until the next bake.
+// Drawing into a canvas that is not on screen can be queued by WebKit. When a
+// cached sheet will be blitted, finish it first or the transition can present only
+// the draws that happened to land and look like torn tiles. Reading one pixel
+// is enough to flush; the read itself is not used.
+function flushSheet(context) {
+  try {
+    context.getImageData(0, 0, 1, 1);
+  } catch (e) {
+    // An unreadable canvas is still drawable. Lose only the head start.
+  }
+}
+
+// Draw the wall into either the cached sheet or the visible canvas. Keeping
+// the drawing in one place means a direct scroll frame and a cached bake cannot
+// disagree about tile geometry, thumbnail requests, or the controls strip.
+function drawSheet(context, fullId) {
+  context.fillStyle = '#000000';
+  context.fillRect(0, 0, W, H);
+  for (var i = 0; i < sheetCells.length; i++) {
+    var cell = sheetCells[i];
+    // The small copy if there is one and the held photo otherwise. `fullId`
+    // is the one tile allowed to prefer its full-size bitmap for a handoff.
+    // Asking only when there is nothing to draw keeps the wire quiet: the
+    // rows already in hand cost nothing extra, and a wall scrolled into the
+    // part of the library nobody has looked at fetches the copies in the band.
+    var frame = (cell.id === fullId ? cache.get(cell.id) : null) ||
+      thumbs.get(cell.id) || cache.get(cell.id);
+    if (!frame) {
+      askThumb(cell.id);
+      continue;
+    }
+    // A slack row is wholly off the glass, so drawing it would only pay for
+    // blits the canvas clips away. Its copy was asked for above if needed.
+    if (cell.y >= wallBox() || cell.y + cell.h <= 0) continue;
+    context.fillStyle = '#000000';
+    context.fillRect(cell.x, cell.y, cell.w, cell.h);
+    var r = fitRect(frame, cell.x, cell.y, cell.w, cell.h);
+    context.drawImage(frame, snap(r.x), snap(r.y), r.w, r.h);
+  }
+  // The controls strip is opaque so a tile scrolling underneath it cannot
+  // show through the HTML widgets. There is deliberately no canvas label:
+  // the select shows the active order, and the search field shows the query.
+  context.fillStyle = '#000000';
+  context.fillRect(0, wallBox(), W, stripH());
+  if (queryTerms(query).length && wallCount() === 0) {
+    context.fillStyle = '#6a6a6a';
+    context.font = Math.max(12, Math.round(Math.min(W, H) / 42)) +
+      'px system-ui, sans-serif';
+    context.textAlign = 'center';
+    context.textBaseline = 'middle';
+    context.fillText(
+      searchPending ? 'Searching…' : 'No matching photos',
+      W / 2,
+      wallBox() / 2
+    );
+  }
+}
+
+// Bake only when a cached representation is needed, such as a pinch or a tile
+// handoff. The settled wall uses drawSheet directly instead; see drawWall.
 function bake(fullId) {
   sheetCells = cells();
   if (!sheet) sheet = document.createElement('canvas');
   // Only resized when it has actually changed. Setting a canvas's size
-  // throws its backing store away and allocates another, and a scrolled wall
-  // bakes on every frame of itself — which is the one thing the size cannot
-  // change underneath.
+  // throws its backing store away and allocates another.
   var backingWidth = Math.max(1, Math.round(W * DPR));
   var backingHeight = Math.max(1, Math.round(H * DPR));
   if (sheet.width !== backingWidth || sheet.height !== backingHeight) {
@@ -1681,66 +1736,41 @@ function bake(fullId) {
   }
   var sg = sheet.getContext('2d');
   sg.setTransform(DPR, 0, 0, DPR, 0, 0);
-  sg.fillStyle = '#000000';
-  sg.fillRect(0, 0, W, H);
-  for (var i = 0; i < sheetCells.length; i++) {
-    var cell = sheetCells[i];
-    // The small copy if there is one and the held photo otherwise. `fullId`
-    // is the one tile allowed to prefer its full-size bitmap for a handoff.
-    // Either way a tile is a decoded bitmap laid into a box, and a bake is
-    // the one moment the frame is willing to pay for it. Asking only when
-    // there is nothing to draw keeps the wire quiet: the rows already in
-    // hand cost nothing extra, and a wall scrolled into the part of the
-    // library nobody has looked at fetches the copies in the band — the rows
-    // on the glass plus one slack row either side — and no more.
-    var frame = (cell.id === fullId ? cache.get(cell.id) : null) ||
-      thumbs.get(cell.id) || cache.get(cell.id);
-    // A photo whose copy has not arrived gets nothing at all: no card, no
-    // name, the black the rest of the glass is already. The wall is
-    // photographs on a black background, and the ones that are not there yet
-    // are simply not there.
-    if (!frame) {
-      askThumb(cell.id);
-      continue;
-    }
-    // A slack row is wholly off the glass, so drawing it would only pay for
-    // blits the canvas clips away. Its copy was asked for above if it was
-    // not already on hand, which is all a slack row is for.
-    if (cell.y >= wallBox() || cell.y + cell.h <= 0) continue;
-    sg.fillStyle = '#000000';
-    sg.fillRect(cell.x, cell.y, cell.w, cell.h);
-    var r = fitRect(frame, cell.x, cell.y, cell.w, cell.h);
-    sg.drawImage(frame, snap(r.x), snap(r.y), r.w, r.h);
-  }
-  // The controls strip is opaque so a tile scrolling underneath it cannot
-  // show through the HTML widgets. There is deliberately no canvas label:
-  // the select shows the active order, and the search field shows the query.
-  sg.fillStyle = '#000000';
-  sg.fillRect(0, wallBox(), W, stripH());
-  if (queryTerms(query).length && wallCount() === 0) {
-    sg.fillStyle = '#6a6a6a';
-    sg.font = Math.max(12, Math.round(Math.min(W, H) / 42)) +
-      'px system-ui, sans-serif';
-    sg.textAlign = 'center';
-    sg.textBaseline = 'middle';
-    sg.fillText(
-      searchPending ? 'Searching…' : 'No matching photos',
-      W / 2,
-      wallBox() / 2
-    );
-  }
+  drawSheet(sg, fullId);
+  flushSheet(sg);
   sheetDirty = false;
 }
 
+// A clean, settled wall can be blitted from its cached sheet. Once it is dirty
+// or moving, draw directly instead: this is the path that must not pay for an
+// offscreen readback on every wheel or touch frame.
+function useDirectWall(z) {
+  return z === 1 && !pinch && !zooming && (sheetDirty || scrolling());
+}
+
 // The wall, and the one photo still travelling across it.
-function drawWall(z) {
-  if (!sheet) bake();
-  if (sheet) {
-    g.globalAlpha = z < SHEET_IN ? z / SHEET_IN : 1;
-    // Drawn at the size it was baked at, which is the glass: a copy, not
-    // a resample. This is the only wall draw any frame makes.
-    g.drawImage(sheet, 0, 0, W, H);
+function drawWall(z, direct) {
+  if (direct === undefined) direct = useDirectWall(z);
+  if (direct) {
+    // The visible canvas is already being painted in requestAnimationFrame,
+    // so no flush is needed here. Invalidate the cached representation too:
+    // the next pinch or handoff must not reuse a sheet from an older scroll.
+    if (scrolling()) invalidateSheet();
+    sheetCells = cells();
+    // Use this exact layout for trimming and drawing, even if a coast crosses
+    // a row boundary while the frame is being prepared.
+    trim(sheetCells);
     g.globalAlpha = 1;
+    drawSheet(g);
+  } else {
+    if (!sheet) bake();
+    if (sheet) {
+      g.globalAlpha = z < SHEET_IN ? z / SHEET_IN : 1;
+      // Drawn at the size it was baked at, which is the glass: a copy, not
+      // a resample.
+      g.drawImage(sheet, 0, 0, W, H);
+      g.globalAlpha = 1;
+    }
   }
   drawZoom(shown, z);
 }
@@ -1782,8 +1812,9 @@ function cellOf(id) {
 
 // The wall is a picture of a moment, and anything can change it: a photo
 // arriving, a photo leaving, the order changing, the position moving, the
-// glass resizing. Rather than track which, every one of them says this and
-// the next still frame rebakes.
+// glass resizing. Rather than track which, every one of them marks the cached
+// sheet stale. A settled wall can draw directly; a later transition that needs
+// the cached representation will bake it.
 function invalidateSheet() {
   sheetDirty = true;
 }
@@ -1794,11 +1825,11 @@ function invalidateSheet() {
 // The wall is still the library while it waits, so a slow photo does not turn
 // a tile into a black placeholder or animate a thumbnail.
 //
-// The wall is already baked when a tile is chosen. Replacing the whole sheet
-// just to put one full-size photo under the animation is a screenful of extra
-// blits on the main thread, which is especially costly on an old iPad. Update
-// only that cell when the existing sheet is still valid; a genuinely dirty or
-// resized wall still takes the normal bake path.
+// When a cached sheet is available, replacing the whole sheet just to put one
+// full-size photo under the animation is a screenful of extra blits on the main
+// thread, which is especially costly on an old iPad. Update only that cell when
+// the existing sheet is still valid; a genuinely dirty or resized wall still
+// takes the normal bake path.
 function handoffCell(id) {
   var frame = cache.get(id);
   if (!frame) return;
@@ -1823,6 +1854,7 @@ function handoffCell(id) {
   // A cell can extend into the reserved strip; bake() covers it afterwards.
   sg.fillStyle = '#000000';
   sg.fillRect(0, wallBox(), W, stripH());
+  flushSheet(sg);
 }
 
 function closeOverCell() {
@@ -2151,8 +2183,8 @@ function onFrame(buffer) {
     // Paint when the photo that just landed is the one on the glass, or
     // the one coming into the gap — which is the same test, since the
     // gap only exists in the direction the glass is being pulled — or
-    // when the wall is on screen, where every tile wants filling. The
-    // rebake itself waits for the fingers to come off: see `paint`.
+    // when the wall is on screen, where every tile wants filling. A cached
+    // sheet waits for the fingers to come off; a settled wall can draw directly.
     if (id === at(neighbour(view.index, pulling())) || browsing()) {
       invalidateSheet();
       requestPaint();
@@ -2195,11 +2227,11 @@ function distance(a, b) {
 // neither shape is wanted beyond the window, and the copies along with the
 // bitmaps: which is what keeps both of them the size of a wall rather than the
 // size of the library over a week of slideshow.
-function trim() {
+function trim(wallCells) {
   var nowId = current();
   var onWall = {};
   if (browsing()) {
-    var list = cells();
+    var list = wallCells || cells();
     for (var w = 0; w < list.length; w++) onWall[list[w].id] = true;
   }
   var doomed = [];
@@ -2348,7 +2380,7 @@ function onRemoved(id) {
 // nothing, because `bake` is already the thing that knows which tiles want one.
 //
 // This is the only way a wall learns. `askThumb` latches before it asks — a
-// wall rebaking sixty times a second must not put sixty requests on the wire for
+// wall painting sixty times a second must not put sixty requests on the wire for
 // one absent file — and without the latch being cleared the answer to a copy
 // that did not exist yet is a tile that stays black until the page is reloaded,
 // however many copies arrive after it.
@@ -2364,8 +2396,8 @@ function onThumb(id) {
   // photograph somebody is looking at in order to fill a tile they cannot see
   // is the wrong thing to spend a frame on.
   //
-  // Both halves are needed: the sheet is only rebaked when it is marked, and a
-  // wall at rest only paints when something asks it to.
+  // Marking invalidates the cached sheet and asks for a paint. A settled wall
+  // draws directly; a transition that needs the cached sheet will rebake it.
   if (browsing()) {
     invalidateSheet();
     requestPaint();
@@ -2666,8 +2698,8 @@ function startPinch(event) {
   // Fingers landing mid-travel take the wall out of the glass's hands, the
   // same way they take a photo out of them: they pick up where it actually
   // is, not where it was heading. The wall has to be stopped rather than
-  // coasting, because the sheet is baked at one place in the library and a
-  // scroll underneath the bake would leave it painting a different one.
+  // coasting, because a cached sheet is baked at one place in the library and
+  // a scroll underneath it would leave it painting a different one.
   catchScroll();
   // A pinch out from a photo opens the wall on that photo, which means
   // bringing it into the window the wall is looking at: the pinch has to have
@@ -2676,7 +2708,7 @@ function startPinch(event) {
   pinch = { d0: d, from: zoomNow(), zoom: zoomNow() };
   zooming = null;
   touchedAt = now();
-  if (sheetDirty) bake();
+  if (sheetDirty || !sheet) bake();
   requestPaint();
 }
 
