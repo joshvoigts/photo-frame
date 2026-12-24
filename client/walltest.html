@@ -824,6 +824,22 @@
     onKeyDown({ key: 'Spacebar', preventDefault: function () {} });
     check('Space stops at the end of the wall', wallGlide.to, wallMax());
     wallGlide = null;
+    wallScroll = wallBox() * 2;
+    onKeyDown({
+      key: ' ',
+      shiftKey: true,
+      preventDefault: function () {}
+    });
+    check('Shift+Space moves the wall up a page', wallGlide.to, wallBox());
+    wallGlide = null;
+    wallScroll = wallBox() / 2;
+    onKeyDown({
+      key: ' ',
+      shiftKey: true,
+      preventDefault: function () {}
+    });
+    check('Shift+Space stops at the beginning of the wall', wallGlide.to, 0);
+    wallGlide = null;
     zoom = 0;
     onKeyDown({ key: ' ', preventDefault: function () {} });
     check('and not while the glass is showing a photo', wallGlide, null);

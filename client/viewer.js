@@ -3694,7 +3694,7 @@ function onKeyDown(event) {
       event.code === 'Space') {
     if (browsing()) {
       if (event.preventDefault) event.preventDefault();
-      nudgeWall(wallBox());
+      nudgeWall(event.shiftKey ? -wallBox() : wallBox());
     }
   } else if (event.key === 'ArrowRight') page(1);
   else if (event.key === 'ArrowLeft') page(-1);
