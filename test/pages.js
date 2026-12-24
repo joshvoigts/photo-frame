@@ -1,18 +1,5 @@
-// A headless run of the test pages in `client/`, for `pnpm test`.
-//
-// There is no build step here and nothing to add. The pages *are* the tests,
-// served to the display exactly as they sit in the repo, so this file only
-// gives a page what a browser gives it — a document, a canvas that accepts
-// drawing and declines to draw, a monotonic clock, and no network — runs its
-// scripts in order, then reads the report back off the page and turns failures
-// into an exit status.
-//
-// The pages stay pages because of where they have to run: the browser that
-// matters is an iPad 2 on iOS 9.3, with no module loader and no test runner,
-// and a syntax error it cannot parse looks exactly like a server that never
-// answered. Node proves the arithmetic on every commit; only the display
-// proves the parsing. Open `selftest.html` and `walltest.html` there too
-// after touching what they cover.
+// Run the browser test pages in a headless DOM/canvas harness.
+// The pages remain the tests for the target display.
 'use strict';
 
 const fs = require('fs');
@@ -24,11 +11,6 @@ const PAGES = ['selftest.html', 'walltest.html'];
 
 const noop = () => {};
 
-// A canvas that takes the drawing and keeps nothing. Nothing here asserts on
-// pixels — that is the display's job — so the whole 2D context can be a set of
-// functions that do nothing, plus the one call that has to answer something:
-// `scaleFor` reads a pixel back to force a scale to happen now rather than at
-// the first draw, and a missing answer would throw in the middle of it.
 function context2d() {
   return {
     setTransform: noop,
@@ -90,10 +72,6 @@ function documentStub() {
       return null;
     },
   };
-  // The elements `viewer.js` reaches for by name at load, and the two every
-  // page writes its report into. Same objects under a name and under a
-  // selector, so a page that asks for `#photo` gets the canvas rather than a
-  // div created by an earlier `getElementById`.
   const seed = {
     photo: element('canvas'),
     info: element('div'),
@@ -112,8 +90,6 @@ function documentStub() {
   return doc;
 }
 
-// One page's worth of world. A fresh context per page, so a global one page
-// leaves behind cannot settle a question the next one is asking.
 function world() {
   const started = Number(process.hrtime.bigint()) / 1e6;
   const sandbox = {
@@ -132,9 +108,6 @@ function world() {
     performance: {
       now: () => Number(process.hrtime.bigint()) / 1e6 - started,
     },
-    // A photo's bytes arrive over a socket nothing here opens, and a small
-    // copy over an `Image` nobody fetches. Both are inert: a `send` that
-    // answers false is what keeps `prefetch` from marking a want as in flight.
     WebSocket: function Socket() {
       this.readyState = 0;
     },
@@ -147,9 +120,6 @@ function world() {
   return sandbox;
 }
 
-// Every `<script>` in the page, in the order the browser would take them: a
-// `src` read off disk, an inline block used as written. No parsing beyond
-// that, which is the whole trick — the page runs the same bytes it serves.
 function scripts(html) {
   const out = [];
   const tag = /<script\b([^>]*)>([\s\S]*?)<\/script>/gi;

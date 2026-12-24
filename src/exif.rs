@@ -1,64 +1,11 @@
-//! The EXIF tag the thumbnail path reads: `Orientation`.
-//! Server caption search uses photo-collect's optional database, not EXIF metadata.
-//!
-//! ## What the tag is
-//!
-//! A camera sensor is landscape and does not know how you were holding the
-//! camera, so a portrait photograph is stored as a landscape one with a note
-//! attached saying which way to turn it. That note is `Orientation`, tag
-//! `0x0112`, one number from 1 to 8: 1 means already upright, 6 means turn it
-//! ninety degrees clockwise, 8 means ninety anticlockwise, and the other four
-//! are mirrorings of those.
-//!
-//! ## Why the frame needs it
-//!
-//! Keepers carry the tag, and the display must honor it: iOS 9's canvas can
-//! paint the raw pixels while a modern browser applies the tag itself. The
-//! wire protocol therefore carries the real orientation in the frame header
-//! and sends an orientation-neutral copy of the bytes. `scaleFor` in
-//! `client/viewer.js` applies the transform during its one scale, on every
-//! browser, without a second browser-side rotation.
-//!
-//! Small copies are different, and this is the reason the tag is read here at
-//! all. A generated thumbnail is a file the frame *writes*, and `bake` draws
-//! tiles with a plain `drawImage`. The turn is therefore baked into the tile's
-//! pixels and no orientation note is written, making it correct on browsers
-//! that do and do not honor EXIF.
-//!
-//! ## Persistent rotation
-//!
-//! `exif_write.rs` composes a requested counterclockwise turn with the tag already in
-//! the keeper and updates that tag without decoding or re-encoding pixels.
-//! Existing entries are normalized without moving their values; an existing
-//! block without the tag gets a new IFD0 containing it while existing TIFF
-//! offsets stay untouched.
-//! A minimal block is added only when there is no EXIF block. The wire
-//! normalization described above is separate from that persistent edit: it
-//! affects only the bytes sent to a display, not the keeper on disk.
+//! Read EXIF orientation from JPEG and PNG metadata.
 
-/// `Orientation`'s tag number, and the only tag worth the walk.
 const ORIENTATION: u16 = 0x0112;
-
-/// JPEG's marker prefix, and the application-call range that holds the
-/// Exif block.
 const JPEG_MARKER: u8 = 0xFF;
 const JPEG_APP1: u8 = 0xE1;
-
-/// The seven bytes that say a JPEG's application segment is an Exif block
-/// rather than a JFIF thumb or somebody's GPS dump.
 const EXIF_HEADER: &[u8] = b"Exif\0\0";
 
-/// The `Orientation` this file asks for, or 1 for "already upright" — which
-/// is also the answer for every file whose Exif cannot be read. Defaults to
-/// upright on purpose: a photograph drawn unrotated is a photograph drawn
-/// wrong in a way a person can see and shrug at, while a photograph rotated
-/// that did not need it is the same shrug turned ninety degrees, and guessing
-/// loudly would be worse than guessing quietly.
-///
-/// The caller supplies either a complete file or a prefix containing the
-/// complete EXIF block. A truncated block is treated as unreadable and yields
-/// 1; thumbnail generation supplies the complete file so an IFD appended at the
-/// end of a large EXIF block is still visible.
+/// Return orientation 1–8, defaulting to 1 for unreadable metadata.
 pub fn orientation(head: &[u8]) -> u16 {
   if let Some(tiff) = jpeg_exif(head) {
     return tiff_orientation(tiff);
@@ -69,14 +16,7 @@ pub fn orientation(head: &[u8]) -> u16 {
   1
 }
 
-/// The TIFF block inside a JPEG's first Exif segment.
-///
-/// The walk stops at the first thing that is not a segment the tag could
-/// hide in, which is what makes it cheap: a real file yields its Exif block
-/// within a handful of segments, and one that is not a JPEG at all falls out
-/// on the second byte. A segment whose declared length would run past the end
-/// of the buffer ends the walk rather than indexing past it, because a
-/// truncated file is a file somebody has to be able to look at.
+/// Find the TIFF block in a JPEG's first EXIF segment.
 fn jpeg_exif(head: &[u8]) -> Option<&[u8]> {
   if head.len() < 2 || head[0] != JPEG_MARKER || head[1] != 0xD8 {
     return None;
@@ -87,9 +27,6 @@ fn jpeg_exif(head: &[u8]) -> Option<&[u8]> {
       return None;
     }
     let marker = head[at + 1];
-    // Standalone markers carry no length and no payload. Everything else is
-    // `FF <marker> <length> <payload>`, length counting itself and not the
-    // two bytes of the marker.
     if marker == 0x01 || (0xD0..=0xD9).contains(&marker) {
       at += 2;
       continue;
@@ -99,20 +36,10 @@ fn jpeg_exif(head: &[u8]) -> Option<&[u8]> {
     if length < 2 {
       return None;
     }
-    // The payload runs from after the length to the end the segment declared,
-    // clamped to the buffer: a truncated file is a file somebody still has to
-    // be able to look at. Both ends are at or after `from` — the loop guard
-    // puts the buffer's end there, and `length >= 2` puts the declared end
-    // there — so this slice cannot invert however the file lies about itself.
     let from = at + 4;
     let to = (at + 2 + length).min(head.len());
     let payload = &head[from..to];
     if marker == JPEG_APP1 && payload.starts_with(EXIF_HEADER) {
-      // The one that asked to be read. A later segment cannot beat it, and a
-      // file with two Exif blocks is a file whose first one every other reader
-      // uses too. Matched against the payload rather than the buffer so a
-      // segment that declares less than the Exif header is a segment that does
-      // not have one, whatever bytes happen to follow it.
       return Some(&payload[EXIF_HEADER.len()..]);
     }
     at += 2 + length;
@@ -120,10 +47,7 @@ fn jpeg_exif(head: &[u8]) -> Option<&[u8]> {
   None
 }
 
-/// The TIFF block inside a PNG's `eXIf` chunk, if it has one. Chunks are
-/// `length(4) type(4) data length(4) crc(4)`, so the walk can hop straight
-/// over the ones that are not it — which matters because the one after
-/// `eXIf` is usually the whole photograph.
+/// Find the TIFF block in a PNG `eXIf` chunk.
 fn png_exif(head: &[u8]) -> Option<&[u8]> {
   const SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
   if head.len() < 8 || head[..8] != SIGNATURE {
@@ -149,13 +73,7 @@ fn png_exif(head: &[u8]) -> Option<&[u8]> {
   None
 }
 
-/// The `Orientation` entry of an IFD0, read in whatever byte order the block
-/// declared.
-///
-/// Anything that does not parse returns 1 rather than an error. This runs on
-/// the path that makes a thumbnail, and a photograph with a mangled Exif block
-/// still deserves a tile: the worst outcome here is the one the tag was
-/// already refusing to answer on every other viewer in the house.
+/// Read IFD0 orientation in either byte order.
 fn tiff_orientation(block: &[u8]) -> u16 {
   if block.len() < 8 {
     return 1;
@@ -179,7 +97,6 @@ fn tiff_orientation(block: &[u8]) -> u16 {
       u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
     }
   };
-  // The magic 42 is the block saying it is a TIFF at all.
   if number(&block[2..4]) != 42 {
     return 1;
   }
@@ -197,9 +114,6 @@ fn tiff_orientation(block: &[u8]) -> u16 {
     if number(&block[at..at + 2]) != ORIENTATION {
       continue;
     }
-    // Short is what the tag is specified as; a Long is what some writers
-    // write anyway, and both put the answer in the four value bytes rather
-    // than behind an offset, because one number is smaller than an offset.
     let value = match number(&block[at + 2..at + 4]) {
       3 => number(&block[at + 8..at + 10]),
       4 => double(&block[at + 8..at + 12]) as u16,
@@ -207,8 +121,6 @@ fn tiff_orientation(block: &[u8]) -> u16 {
     };
     return match value {
       1..=8 => value,
-      // 0 and 9 upwards are not orientations. A file that says one is a file
-      // that does not know, which is what 1 already means.
       _ => 1,
     };
   }
@@ -219,7 +131,6 @@ fn tiff_orientation(block: &[u8]) -> u16 {
 mod tests {
   use super::*;
 
-  /// A TIFF block with one `Orientation` entry, big or little endian.
   fn tiff(big: bool, value: u16) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend(if big { b"MM" } else { b"II" });
@@ -229,7 +140,6 @@ mod tests {
       42u16.to_le_bytes()
     };
     out.extend(magic);
-    // IFD0 straight after the eight-byte header.
     let offset = if big {
       8u32.to_be_bytes()
     } else {
@@ -242,7 +152,6 @@ mod tests {
       1u16.to_le_bytes()
     };
     out.extend(count);
-    // tag, type Short, one value, value in place.
     let entry: [u8; 12] = if big {
       let mut e = [0; 12];
       e[0..2].copy_from_slice(&ORIENTATION.to_be_bytes());
@@ -267,9 +176,6 @@ mod tests {
     out
   }
 
-  /// A JPEG head: SOI, one application segment, then the start of entropy
-  /// data. The parser never needs a real picture, so giving it one would be
-  /// a fixture that tests the decoder instead of this module.
   fn jpeg(segment: &[u8]) -> Vec<u8> {
     let mut out = vec![0xFF, 0xD8];
     if !segment.is_empty() {
@@ -317,7 +223,6 @@ mod tests {
   #[test]
   fn a_file_with_no_note_is_upright() {
     assert_eq!(orientation(&jpeg(&[])), 1);
-    // An application segment that is JFIF rather than Exif carries no tag.
     let mut jfif = b"JFIF\0".to_vec();
     jfif.extend(0u16.to_be_bytes());
     assert_eq!(orientation(&jpeg(&jfif)), 1);
@@ -325,7 +230,6 @@ mod tests {
 
   #[test]
   fn an_absent_entry_is_upright() {
-    // A TIFF block that parses and simply does not mention orientation.
     let mut block = EXIF_HEADER.to_vec();
     block.extend(b"II");
     block.extend(42u16.to_le_bytes());
@@ -337,37 +241,27 @@ mod tests {
   #[test]
   fn a_png_carries_one_too() {
     assert_eq!(orientation(&png(b"eXIf", &tiff(false, 6))), 6);
-    // And the walk hops the ones it is not aimed at.
     assert_eq!(orientation(&png(b"IDAT", &[1, 2, 3])), 1);
   }
 
   #[test]
   fn nonsense_is_answered_quietly() {
-    // Not a JPEG and not a PNG.
     assert_eq!(orientation(b"GIF89a"), 1);
     assert_eq!(orientation(&[]), 1);
-    // A JPEG whose segment claims more file than there is.
     let mut out = vec![0xFF, 0xD8, 0xFF, 0xE1];
     out.extend(9000u16.to_be_bytes());
     out.extend(b"Exif\0\0");
     assert_eq!(orientation(&out), 1);
-    // A value that is not an orientation at all.
     assert_eq!(orientation(&jpeg(&exif_block(0))), 1);
     assert_eq!(orientation(&jpeg(&exif_block(200))), 1);
   }
 
   #[test]
   fn a_segment_shorter_than_its_own_header_is_refused() {
-    // The dangerous direction of a bad length: a segment declaring a payload
-    // smaller than the seven Exif bytes, with those bytes physically following
-    // it anyway. Reading the tag out of them meant slicing *backwards* past the
-    // end the segment declared, which panics rather than declines — and this
-    // runs one file at a time on a thread nothing else is waiting on, so the
-    // honest answer is the same 1 every other unreadable file gets.
+    // Reject lengths that would slice outside the segment.
     let mut out = vec![0xFF, 0xD8, 0xFF, 0xE1, 0x00, 0x02];
     out.extend(exif_block(6));
     assert_eq!(orientation(&out), 1);
-    // Two bytes short of the header is the same trap, one step gentler.
     let mut out = vec![0xFF, 0xD8, 0xFF, 0xE1, 0x00, 0x07];
     out.extend(exif_block(6));
     assert_eq!(orientation(&out), 1);
@@ -375,9 +269,7 @@ mod tests {
 
   #[test]
   fn the_walk_stops_at_the_first_segment() {
-    // Two Exif blocks: the first one wins, which is what every other reader
-    // does with a file that has two, and what makes this cheap enough to run
-    // on the head of a file rather than the whole of it.
+    // The first EXIF block wins.
     let mut head = jpeg(&exif_block(6));
     head.extend([0xFF, 0xE1]);
     let second = exif_block(8);

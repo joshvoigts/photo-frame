@@ -1,9 +1,4 @@
-//! Keyword search over library names and optional database captions.
-//!
-//! A search is explicit user input. Captions come only from photo-collect's
-//! optional SQLite database. Without a database, or if it cannot be read,
-//! search filenames only. The resulting ids are sent back to the display; no
-//! photograph bytes are decoded or sent.
+//! Keyword search over names and optional database captions.
 
 use crate::library::SearchPhoto;
 use std::{collections::HashMap, path::PathBuf};
@@ -14,7 +9,6 @@ fn finish_term(
   started: &mut bool,
 ) {
   if *started && !word.is_empty() {
-    // photo-collect grep normalizes each shell-parsed argument the same way.
     let normalized = word
       .split_whitespace()
       .collect::<Vec<_>>()
@@ -28,10 +22,7 @@ fn finish_term(
   *started = false;
 }
 
-/// Parse the shell-like query syntax shared with the browser: whitespace
-/// separates terms, quotes keep a phrase together, and backslash escapes the
-/// next character. Each term is whitespace-normalized like `photo-collect
-/// grep`; empty terms are ignored.
+/// Parse whitespace-separated terms, quoted phrases, and backslash escapes.
 fn query_terms(query: &str) -> Vec<String> {
   let mut terms = Vec::new();
   let mut word = String::new();
@@ -78,13 +69,8 @@ fn query_terms(query: &str) -> Vec<String> {
   terms
 }
 
-/// Return the ids whose name or database caption contains every query term.
-///
-/// Terms are literal, case-insensitive substrings, like `photo-collect grep`:
-/// `%` and `_` have no special meaning, and two words are an AND rather than an
-/// OR. Both scanned and canonical path spellings are tried; conflicting captions
-/// are ignored. An empty caption map gives filename-only search. Results stay in
-/// library order; the display applies its own sort.
+/// Return ids whose name or caption contains every literal,
+/// case-insensitive term.
 pub fn find(
   photos: &[SearchPhoto],
   query: &str,
@@ -101,8 +87,6 @@ pub fn find(
       let scanned = captions.get(&photo.path);
       let canonical = captions.get(&photo.canonical_path);
       let caption = match (scanned, canonical) {
-        // The two spellings can name different rows. If they disagree, do not
-        // guess which caption belongs to this directory entry.
         (Some(a), Some(b)) if a != b => "",
         (Some(a), _) => a.as_str(),
         (_, Some(b)) => b.as_str(),

@@ -1,11 +1,4 @@
-//! Lossless EXIF orientation edits for the persistent rotate command.
-//!
-//! The pixel payload is never decoded or re-encoded here. Existing EXIF
-//! orientation entries are normalized without moving their values. If an
-//! existing block has no
-//! orientation entry, a new IFD0 is appended with the tag while all existing
-//! TIFF-relative offsets stay put. A minimal EXIF block is added only when
-//! the file has no EXIF block at all.
+//! Lossless EXIF orientation edits for persistent rotation.
 
 use crate::exif;
 use std::{
@@ -18,10 +11,7 @@ const ORIENTATION: u16 = 0x0112;
 const EXIF_HEADER: &[u8] = b"Exif\0\0";
 const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 
-/// Compose a counterclockwise quarter-turn with the orientation already in a file.
-///
-/// EXIF orientations are transforms, not angles. Composing the transforms gives
-/// this permutation; applying it four times is the identity.
+/// Compose a counterclockwise quarter-turn with an orientation.
 pub fn rotate_counterclockwise(orientation: u16) -> u16 {
   match orientation {
     1 => 8,
@@ -37,7 +27,6 @@ pub fn rotate_counterclockwise(orientation: u16) -> u16 {
   }
 }
 
-/// Return updated bytes and the orientation they now carry.
 pub fn rotate_bytes(bytes: &[u8]) -> Result<(Vec<u8>, u16), String> {
   let old = exif::orientation(bytes);
   let new = rotate_counterclockwise(old);
@@ -45,7 +34,7 @@ pub fn rotate_bytes(bytes: &[u8]) -> Result<(Vec<u8>, u16), String> {
   Ok((updated, new))
 }
 
-/// Rotate a keeper without decoding its pixels, replacing it atomically.
+/// Rotate a keeper without re-encoding pixels, replacing it atomically.
 pub fn rotate_file(path: &Path) -> Result<u16, String> {
   let bytes = fs::read(path).map_err(|err| err.to_string())?;
   let (updated, new) = rotate_bytes(&bytes)?;
@@ -84,12 +73,7 @@ fn write_orientation(
   }
 }
 
-/// Make a wire copy orientation-neutral without changing its pixels.
-///
-/// The server keeps the real orientation in the frame header. Setting the
-/// in-band tag to 1 prevents a modern browser from applying it before the
-/// client's manual renderer does. Existing entries are updated in place, so
-/// this does not allocate a second full-size photograph.
+/// Set the in-band orientation to 1 without changing pixels.
 pub fn neutralize(bytes: &mut [u8]) -> Result<(), String> {
   if bytes.starts_with(&[0xff, 0xd8]) {
     let span = jpeg_span(bytes)?
@@ -120,7 +104,7 @@ struct JpegSpan {
   end: usize,
 }
 
-/// Locate the first EXIF APP1 segment without accepting a truncated segment.
+/// Find a complete EXIF APP1 segment.
 fn jpeg_span(bytes: &[u8]) -> Result<Option<JpegSpan>, String> {
   let mut at = 2;
   while at + 4 <= bytes.len() {
@@ -165,7 +149,7 @@ fn jpeg_span(bytes: &[u8]) -> Result<Option<JpegSpan>, String> {
 }
 
 fn jpeg_insert_at(bytes: &[u8]) -> Result<usize, String> {
-  // JFIF keeps APP0 immediately after SOI. EXIF conventionally follows it.
+  // EXIF conventionally follows JFIF APP0 segments.
   let mut at = 2;
   while at + 4 <= bytes.len()
     && bytes[at] == 0xff
@@ -259,8 +243,7 @@ fn png_span(bytes: &[u8]) -> Result<Option<PngSpan>, String> {
 }
 
 fn png_insert_at(bytes: &[u8]) -> Result<usize, String> {
-  // eXIf belongs after IHDR and before IDAT. Inserting directly after IHDR
-  // avoids disturbing any other chunk or its CRC.
+  // Insert after IHDR and before IDAT.
   if bytes.len() < 33 || &bytes[12..16] != b"IHDR" {
     return Err("PNG has no valid IHDR".into());
   }
@@ -311,7 +294,6 @@ fn write_png(bytes: &[u8], value: u16) -> Result<Vec<u8>, String> {
   Ok(out)
 }
 
-/// A minimal little-endian TIFF block with one IFD0 Orientation entry.
 fn minimal_tiff(value: u16) -> Vec<u8> {
   let mut out = Vec::with_capacity(26);
   out.extend_from_slice(b"II");
@@ -327,8 +309,7 @@ fn minimal_tiff(value: u16) -> Vec<u8> {
   out
 }
 
-/// Find an Orientation entry and normalize it to one inline SHORT value.
-/// Normalizing the entry avoids moving any other TIFF value or offset.
+/// Normalize an Orientation entry to an inline SHORT value.
 fn update_tiff(block: &mut [u8], value: u16) -> Result<bool, String> {
   let Some(at) = orientation_entry(block)? else {
     return Ok(false);
@@ -391,13 +372,7 @@ fn orientation_entry(block: &[u8]) -> Result<Option<usize>, String> {
   Ok(None)
 }
 
-/// Add an inline Orientation entry without invalidating TIFF offsets.
-///
-/// The TIFF header and every existing value stay at the same offset. Copy
-/// the old IFD0 entries into a new word-aligned IFD0 at the end of the block,
-/// insert the new SHORT in tag order, and point the header at that copy. The
-/// copied entries still name the original out-of-line values, and the old
-/// next-IFD pointer is copied unchanged. The old IFD is simply left behind.
+/// Append a new IFD0 containing Orientation, preserving existing offsets.
 fn insert_orientation(
   block: &[u8],
   value: u16,
@@ -420,8 +395,7 @@ fn insert_orientation(
     .and_then(|at| at.checked_add(4))
     .ok_or_else(|| "EXIF block is too large".to_string())?;
 
-  // IFD entries are kept in tag order where the existing block has that
-  // order. Copying the entries verbatim is what preserves their value offsets.
+  // Copy entries verbatim to preserve value offsets.
   let mut insert_at = ifd.count;
   for index in 0..ifd.count {
     let at = ifd.at + 2 + index * 12;
@@ -433,7 +407,6 @@ fn insert_orientation(
 
   let mut out = Vec::with_capacity(new_len);
   out.extend_from_slice(block);
-  // resize also supplies the alignment byte when the old block is odd-sized.
   out.resize(new_at + 2, 0);
   write32(&mut out, 4, new_at as u32, ifd.little);
   write16(&mut out, new_at, new_count as u16, ifd.little);
@@ -502,7 +475,6 @@ fn write32(bytes: &mut [u8], at: usize, value: u32, little: bool) {
   bytes[at..at + 4].copy_from_slice(&quad);
 }
 
-/// PNG's CRC32 (the same polynomial as zip and PNG).
 fn crc32(bytes: &[u8]) -> u32 {
   let mut crc = 0xffff_ffffu32;
   for &byte in bytes {
@@ -555,18 +527,14 @@ mod tests {
     write32(&mut out, 4, 8, little);
     write16(&mut out, 8, 2, little);
 
-    // ImageDescription: six ASCII bytes stored out of line at offset 40.
     write16(&mut out, 10, 0x010e, little);
     write16(&mut out, 12, 2, little);
     write32(&mut out, 14, 6, little);
     write32(&mut out, 18, 40, little);
-    // ExifIFD: a pointer to an empty sub-IFD at offset 54. Its tag is above
-    // Orientation, so insertion has to happen between the two old entries.
     write16(&mut out, 22, 0x8769, little);
     write16(&mut out, 24, 4, little);
     write32(&mut out, 26, 1, little);
     write32(&mut out, 30, 54, little);
-    // IFD0 is followed by another IFD at offset 48.
     write32(&mut out, 34, 48, little);
     out[40..46].copy_from_slice(b"hello\0");
     out
@@ -705,7 +673,6 @@ mod tests {
       assert_eq!(orientation, 8);
       assert_eq!(exif::orientation(&updated), 8);
       assert!(updated.ends_with(&original[original.len() - 6..]));
-      // Once inserted, later turns update that entry instead of adding IFDs.
       let (again, orientation) = rotate_bytes(&updated).unwrap();
       assert_eq!(orientation, 3);
       assert_eq!(again.len(), updated.len());
@@ -729,9 +696,6 @@ mod tests {
     let mut block = vec![0; 58];
     block[..2].copy_from_slice(b"II");
     write16(&mut block, 2, 42, true);
-    // The offset itself is also the IFD count at offset 4: four entries.
-    // Four zero entries and a next pointer make the old structural walk accept
-    // this malformed block, so the header-overlap check has to reject it.
     write32(&mut block, 4, 4, true);
     assert!(rotate_bytes(&jpeg(Some(&block))).is_err());
   }
@@ -748,7 +712,6 @@ mod tests {
       assert_eq!(&updated[40..46], b"hello\0");
       assert_eq!(read32(&updated, ifd.next_at, little), 48);
 
-      // Both old entries are copied byte-for-byte, including their offsets.
       for old_at in [10, 22] {
         let tag = read16(&original, old_at, little);
         let mut found = false;

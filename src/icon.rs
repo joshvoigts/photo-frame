@@ -1,32 +1,11 @@
-//! The home-screen icon, drawn by the server instead of shipped as a
-//! file.
-//!
-//! A page that declares no icon of its own is given whatever iOS can
-//! photograph off the screen: a landscape screenshot squeezed into a
-//! square tile and letterboxed with white above and below it. That is
-//! the white band under a small photo that makes the tile look broken.
-//! So the server draws one — a framed print on a dark wall — and
-//! encodes it as PNG here, in the same program that draws the photos,
-//! rather than carrying a binary blob through the repository.
-//!
-//! The encoder is the standard library and nothing else. A PNG is a
-//! handful of chunks around a zlib stream, and a zlib stream is allowed
-//! to hold its data uncompressed, which is what this does: the icon is
-//! a hundred kilobytes, and on a LAN that is not worth a dependency. The
-//! one cost of the shortcut is paid once an hour rather than once a look,
-//! which is what `ICON_CACHE` in `crate::ws` is for.
+//! Draw and encode the home-screen icon without a binary asset or dependency.
 
 use std::sync::{LazyLock, OnceLock};
 
-/// Edge length in pixels. iOS asks for 180 at 2x and 3x and scales
-/// smaller tiles down from it, so one size covers every device.
 const SIZE: u32 = 180;
-
-/// Samples per axis when resolving a pixel. The edges here are
-/// diagonals and circles, and without this they are staircases.
 const SS: usize = 3;
 
-// Colours, as a print would hang on a wall at dusk.
+// Print-inspired colours.
 const WALL: [u8; 3] = [0x0c, 0x0e, 0x13];
 const FRAME: [u8; 3] = [0xef, 0xe9, 0xdc];
 const SKY_TOP: [u8; 3] = [0x16, 0x26, 0x3f];
@@ -36,8 +15,7 @@ const PEAK_FAR: [u8; 3] = [0x2f, 0x4d, 0x6b];
 const PEAK_NEAR: [u8; 3] = [0x1b, 0x2f, 0x45];
 const SUN: [u8; 3] = [0xf5, 0xb9, 0x5c];
 
-// The print, in fractions of the tile. Everything else is derived from
-// these, so moving the frame moves the picture inside it.
+// Print geometry as fractions of the tile.
 const FRAME_HW: f32 = 0.39;
 const FRAME_HH: f32 = 0.37;
 const FRAME_R: f32 = 0.07;
@@ -47,10 +25,7 @@ const PICTURE_HH: f32 = FRAME_HH - STROKE;
 const PICTURE_R: f32 = 0.035;
 const PICTURE_TOP: f32 = 0.5 - PICTURE_HH;
 
-// The picture: a horizon, a sun above it, and two peaks standing on
-// the line. The near peak runs off the right edge and is cropped by
-// the frame, which is what makes it read as a photograph rather than
-// a diagram.
+// A horizon, sun, and two peaks.
 const HORIZON: f32 = 0.70;
 const SUN_X: f32 = 0.685;
 const SUN_Y: f32 = 0.355;

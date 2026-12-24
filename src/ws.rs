@@ -23,73 +23,21 @@ use tokio_tungstenite::tungstenite::{
 };
 use tokio_tungstenite::WebSocketStream;
 
-/// Photos one display may have in flight at once.
-///
-/// A display asks for a window around the photo it is showing — two
-/// behind it, itself, and three after it, which is six — and asks for
-/// the whole window at once when it lands on a new photo. The read loop
-/// awaits a permit before it will read the next message, so a ceiling
-/// below the window serialises its tail: the last want sits waiting for
-/// one of the first five to finish reading before its own disk read even
-/// starts. Seven is the window plus one, so a want that arrives while the
-/// glass is already moving does not have to wait behind one that is
-/// already spent.
-///
-/// The window is six on purpose: it is also the wall of tiles a pinch
-/// opens, which wants every photo on it already in hand. A ceiling that
-/// cannot keep up with it is a wall that fills in one tile at a time.
-///
-/// It is still a ceiling rather than an unbounded queue, so a client
-/// asking for the whole library queues in its own read loop instead of
-/// filling memory with megabytes nobody is going to draw. Taking the
-/// permit in that loop is what makes the bound reach the socket, which is
-/// the only bound a client cannot grow: queueing wants as tasks instead
-/// would park a pending task per request and cap nothing but disk reads.
-///
-/// The price is a serial loop, so a `hide` that arrives behind a full
-/// window waits for one read to finish before it is seen. On a local disk
-/// that is milliseconds, and a hide a moment late is cheaper than the
-/// memory the other shape gives away.
+// Bound each display's outstanding reads and memory use.
 const IN_FLIGHT: usize = 7;
 
-/// Hide and rotate are edits to the keeper or its small copy. Serialize them
-/// with one another so a rotation cannot race a hide.
+// Serialize hide and rotate operations.
 static EDIT_LOCK: LazyLock<Mutex<()>> =
   LazyLock::new(|| Mutex::new(()));
 
-/// Photo reads take a read guard; replacing a keeper takes the write guard.
-/// The guard lives in the blocking read/write task, so independent reads can
-/// still proceed concurrently without observing a half-replaced file.
+// Let reads proceed while keepers are replaced.
 static PHOTO_LOCK: LazyLock<RwLock<()>> =
   LazyLock::new(|| RwLock::new(()));
 
-/// What is in the repo is what lands on the glass after a reload, which is
-/// the whole development model of a page with no build step — so no page,
-/// photo or small copy may be answered out of a browser's cache.
 const NO_STORE: &str = "no-store";
-
-/// The drawn icon is the one response that is not in the repo to reload and
-/// is identical on every boot. It is encoded uncompressed — see
-/// `crate::icon` — so it is near enough a hundred kilobytes, more than the
-/// page that asks for it. An hour rather than a year, because the colours
-/// are constants someone edits and rebuilds, and a tile that took a year to
-/// change would make that look broken.
 const ICON_CACHE: &str = "max-age=3600";
 
-/// Routes one accepted connection: serve static files or upgrade to
-/// WebSocket. Every connection says who asked for what, so a display that
-/// shows nothing can be told apart from a display that never reached us.
-///
-/// `thumbs` is the folder of small copies, or None when there is none —
-/// decided once at startup, so a request cannot ask for a folder of its own
-/// choosing. It arrives canonical for the same reason: the check that a
-/// small copy stays inside that folder needs the spelling the filesystem
-/// resolves to, once, rather than every tile request working it out again.
-///
-/// `demand` is how a connection tells the small-copy worker where its glass
-/// is: by asking for photographs, and by asking for small copies that turn out
-/// not to exist. Nothing else in the server learns what anyone is looking at,
-/// and nothing here waits on the worker.
+/// Serve static files or upgrade one connection.
 pub async fn handle_connection(
   mut stream: TcpStream,
   gallery: Arc<Mutex<Gallery>>,
@@ -122,9 +70,6 @@ pub async fn handle_connection(
       .await;
     }
     Some(path) => {
-      // Thumbnail requests are the highest-frequency log line on a wall.
-      // Keep them out of the journal unless diagnostics were explicitly
-      // enabled; other static routes remain visible.
       if path.starts_with(b"/thumbs/") {
         debug!("{peer} {}", String::from_utf8_lossy(path));
       } else {
@@ -138,16 +83,7 @@ pub async fn handle_connection(
   }
 }
 
-/// The first bytes of a request that was not one, so a wrong protocol
-/// and a probe can be told apart from a client that simply broke.
-///
-/// `request_path` wants a space in the request line, and finds none in
-/// anything that is not HTTP at all. Sixteen bytes is enough to name
-/// what arrived — a TLS handshake starts `16 03`, which is what an
-/// `https://` aimed at this plain HTTP port looks like from here — and
-/// keeps the journal to one line. An empty head means the connection
-/// was opened and dropped without sending anything, which is what a
-/// port scan looks like.
+/// Show up to 16 bytes of an invalid request.
 fn first_bytes(head: &[u8]) -> String {
   if head.is_empty() {
     return "nothing sent".to_string();
@@ -166,7 +102,6 @@ fn first_bytes(head: &[u8]) -> String {
   out
 }
 
-/// Reads the HTTP request head (up to `\r\n\r\n`), truncated at 8 KiB.
 async fn read_head(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
   let mut buf = vec![0; 1024];
   let mut head = Vec::new();
@@ -183,9 +118,6 @@ async fn read_head(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
   Ok(head)
 }
 
-/// Upgrades one connection and then runs it. `peer` is for the log: a
-/// display that shows nothing has to be tellable from one that never
-/// reached the port, and a refusal has to be tellable from both.
 async fn handle_ws(
   mut stream: TcpStream,
   head: &[u8],
@@ -196,7 +128,6 @@ async fn handle_ws(
   search_permits: Arc<Semaphore>,
 ) -> io::Result<()> {
   let Some(key) = header_value(head, b"Sec-WebSocket-Key") else {
-    // Not an upgrade request at all.
     return reject(stream, "400 Bad Request").await;
   };
   if !origin_is_this_host(head) {
@@ -220,7 +151,6 @@ async fn handle_ws(
   Ok(())
 }
 
-/// Answers a request that will not be upgraded, and closes.
 async fn reject(
   mut stream: TcpStream,
   status: &str,
@@ -233,33 +163,16 @@ async fn reject(
   Ok(())
 }
 
-/// True when the request either named no `Origin` or named this host.
-///
-/// Nothing along a websocket upgrade is same-origin: a browser will open
-/// `ws://192.0.2.7:8124/ws` from any page it likes, and the only thing a
-/// plain HTTP server can hold that request against is the `Origin` the
-/// browser insists on sending. So this is the one line that keeps a page
-/// somebody else opened — on a laptop across the room, on the same wifi —
-/// from driving a wall and hiding every photo on it.
-///
-/// It costs the displays nothing. Safari sends the address of the page it
-/// loaded, which is this host by definition, and a client that is not a
-/// browser sends no `Origin` to refuse at all.
+/// Require a supplied origin and host to name the same authority.
 fn origin_is_this_host(head: &[u8]) -> bool {
-  // `Sec-WebSocket-Origin` is the name from the older draft; both mean the
-  // same thing and a browser sends one of them.
   let Some(origin) = header_value(head, b"Origin")
     .or_else(|| header_value(head, b"Sec-WebSocket-Origin"))
   else {
     return true;
   };
-  // Nothing to compare against. A client that sends an `Origin` but no
-  // `Host` is not a browser, and HTTP/1.0 has no `Host` to insist on.
   let Some(host) = header_value(head, b"Host") else {
     return true;
   };
-  // `http://frame.example:8124/` and `https://frame.example:8124` both reduce
-  // to the authority, which is what `Host` holds.
   let scheme = match origin.windows(3).position(|part| part == b"://")
   {
     Some(at) => &origin[at + 3..],
@@ -286,10 +199,7 @@ fn generation_is_latest(
     == Some(generation)
 }
 
-/// Coalesce searches for one socket into one worker. A watch slot holds only
-/// the newest request, while the shared semaphore bounds searches across all
-/// sockets. Generations are checked before and after the blocking
-/// read so a superseded request never sends an answer.
+/// Keep only the newest search per socket and bound concurrent scans.
 fn spawn_search_worker(
   gallery: Arc<Mutex<Gallery>>,
   tx: UnboundedSender<Message>,
@@ -321,13 +231,9 @@ fn spawn_search_worker(
         continue;
       }
       let result = task::spawn_blocking(move || {
-        // Keep the permit in the blocking task, so it is held for the whole
-        // database query and search and released even if the task unwinds.
         let _permit = permit;
         let captions = match collect_db {
           Some(path) => {
-            // photo-collect can record either the directory-entry spelling or
-            // its canonical target, depending on how the row was written.
             let mut paths = Vec::with_capacity(photos.len() * 2);
             for photo in &photos {
               paths.push(photo.path.as_path());
@@ -338,8 +244,6 @@ fn spawn_search_worker(
             match crate::db::captions(&path, &paths) {
               Ok(captions) => captions,
               Err(err) => {
-                // Caption search requires the database. If it cannot be read,
-                // an empty map leaves filename results as the fallback.
                 eprintln!(
                   "could not read caption database {}: {err}",
                   path.display()
@@ -369,8 +273,6 @@ fn spawn_search_worker(
   });
 }
 
-/// Choose one metadata row for a scanned photo, refusing conflicting
-/// scanned/canonical claims just as caption search does.
 fn photo_occasion_metadata<'a>(
   photo: &library::SearchPhoto,
   metadata: &'a HashMap<PathBuf, OccasionMetadata>,
@@ -385,10 +287,7 @@ fn photo_occasion_metadata<'a>(
   }
 }
 
-/// Turn database rows into the compact wire snapshot. Only a real normalized
-/// capture timestamp is usable. A label without an occasion id, an id without
-/// a label, or a missing/invalid date is not a headed occasion: the photo sorts
-/// as an ordinary photo.
+/// Convert valid metadata rows into the compact wire snapshot.
 fn occasion_entries(
   photos: &[library::SearchPhoto],
   metadata: &HashMap<PathBuf, OccasionMetadata>,
@@ -431,10 +330,7 @@ fn occasion_entries(
     .collect()
 }
 
-/// Load the occasion snapshot off the event loop. The snapshot is pushed after
-/// the welcome, so a display never has to request it or wait before showing
-/// its slideshow. The shared permit bounds concurrent SQLite reads; each
-/// connection still takes its own snapshot.
+/// Load the occasion snapshot off the event loop.
 async fn load_occasions(
   gallery: Arc<Mutex<Gallery>>,
   tx: UnboundedSender<Message>,
@@ -485,8 +381,6 @@ async fn load_occasions(
       return;
     }
   };
-  // A snapshot with no capture dates cannot provide a chronological view.
-  // Leave the client's occasion option disabled in that case as well.
   if !entries.iter().any(|entry| entry.taken_at.is_some()) {
     return;
   }
@@ -505,14 +399,7 @@ fn spawn_occasion_load(
   });
 }
 
-/// Runs the read/write loops for one connected display.
-///
-/// Everything a display asks for is answered from here: the server keeps
-/// no per-client state beyond the socket itself, so there is no slideshow
-/// task to route through and nothing to fall out of step.
-///
-/// Each want is also passed to `demand`. A photo being asked for is the one
-/// thing a display says about where it is, and it costs a subtraction to know.
+/// Run one display's read/write loops.
 async fn client_loop(
   ws: WebSocketStream<TcpStream>,
   gallery: Arc<Mutex<Gallery>>,
@@ -524,17 +411,10 @@ async fn client_loop(
   let (tx, rx) = unbounded::<Message>();
   let permits = Arc::new(Semaphore::new(IN_FLIGHT));
 
-  // Joining hands the gallery our outbound channel and sends the
-  // welcome; everything the client receives is written from here.
   gallery.lock().await.join(tx.clone());
 
-  // A watch slot, rather than a queue of tasks, makes a typing burst one
-  // pending search. The worker is detached; closing the socket closes the
-  // sender and lets it exit after any already-running scan finishes.
   let (search_tx, search_rx) =
     watch::channel::<Option<SearchRequest>>(None);
-  // Occasion metadata is a one-time snapshot for this socket. It is pushed
-  // after the welcome and never holds up the slideshow or the photo reads.
   spawn_occasion_load(
     gallery.clone(),
     tx.clone(),
@@ -555,9 +435,6 @@ async fn client_loop(
       }
       match parse_client_msg(msg.to_text().unwrap_or_default()) {
         Some(ClientMsg::Want { id }) => {
-          // Where this display is: the photo it is showing, or one of the
-          // four it wants ready around it. The small-copy worker is the only
-          // reader, and it never blocks anything on the answer.
           demand.look(id);
           want(&tx, &gallery, &permits, id).await;
         }
@@ -566,16 +443,10 @@ async fn client_loop(
           let _photo_guard = PHOTO_LOCK.write().await;
           let mut gallery = gallery.lock().await;
           gallery.hide(id);
-          // Keep the name-based thumbnail gate in step with the gallery. Doing
-          // this under the same lock preserves hide order across connections.
           let listing = gallery.listing();
           demand.reload(&listing);
         }
         Some(ClientMsg::Rotate { id }) => {
-          // Take the edit lock before detaching so rotate/hide ordering stays
-          // the order the client sent them in. The task owns the guard and can
-          // finish after this display disconnects; a later rotate waits here
-          // rather than building an unbounded queue of detached tasks.
           let edit_guard = EDIT_LOCK.lock().await;
           let tx = tx.clone();
           let gallery = gallery.clone();
@@ -601,13 +472,7 @@ async fn client_loop(
   future::select(inbound, outbound).await;
 }
 
-/// Persist one counterclockwise EXIF rotation and refresh every display.
-///
-/// This runs in its own task, not in the requesting socket's read loop. The
-/// edit lock covers the whole operation, including thumbnail generation, so
-/// another rotate or hide cannot change the keeper underneath it. The thumbnail
-/// write lock covers invalidation, keeper replacement and regeneration; the
-/// photo write lock is dropped after replacement so new photo reads can start.
+/// Persist one rotation and refresh every display.
 async fn rotate(
   _edit_guard: MutexGuard<'static, ()>,
   tx: &UnboundedSender<Message>,
@@ -640,8 +505,6 @@ async fn rotate(
       keeper: path.clone(),
       thumb: dir.join(&thumb_name),
     };
-    // The serving route also accepts the keeper's original spelling. Remove
-    // that alternate copy too, or it can continue winning over the new `.jpg`.
     let alternate = (name != thumb_name).then(|| dir.join(&name));
     task::spawn_blocking(move || {
       let photo_guard = write_guard;
@@ -692,8 +555,6 @@ async fn rotate(
   let regenerated = match edited.thumbnail {
     Ok(()) => thumbs.is_some(),
     Err(err) => {
-      // The keeper edit succeeded, but its old copies were already removed.
-      // Wake the worker to rediscover the missing copy from the filesystem.
       if thumbs.is_some() {
         demand.wake();
       }
@@ -702,7 +563,6 @@ async fn rotate(
     }
   };
 
-  // Publish only after the thumbnail is new or every old spelling is gone.
   let mut gallery = gallery.lock().await;
   gallery.rotated(id, edited.orientation);
   if regenerated {
@@ -710,26 +570,13 @@ async fn rotate(
   }
 }
 
-/// Sends one photo: its bytes as one frame, with its id and orientation in front.
-///
-/// The name is not sent alongside it. Every name went out in the welcome's
-/// listing, so the picture and its orientation are the only things left worth
-/// a round trip, and they arrive together in one frame.
-///
-/// Reading happens on a blocking thread, because a photo on a spinning
-/// disk or an SD card is not something to do inside the async loop. The id
-/// and real EXIF orientation are carried in the frame header; oriented bytes
-/// are neutralized in memory for the wire copy. A hide or rotation landing
-/// while a read is in flight is handled by the client's revision guard.
+/// Read and send one photo off the event loop.
 async fn want(
   tx: &UnboundedSender<Message>,
   gallery: &Arc<Mutex<Gallery>>,
   permits: &Arc<Semaphore>,
   id: u32,
 ) {
-  // The bound is `IN_FLIGHT`'s to explain; here it means this loop stops
-  // reading until one read is finished. Wait for the permit before taking
-  // the read guard so queued requests do not block a rotation needlessly.
   let Ok(permit) = permits.clone().acquire_owned().await else {
     return;
   };
@@ -753,16 +600,9 @@ async fn want(
             return;
           }
         }
-        // The header carries the real orientation; the bytes carry 1 so a
-        // browser cannot apply the transform before the client does.
         let _ =
           tx.unbounded_send(protocol::frame(id, orientation, &bytes));
       }
-      // Missing between the lookup and the read, which is what a hide
-      // landing mid-swipe looks like from here: the display asked for a
-      // photo, the photo went, and the drive is fine. A diagnostic then,
-      // not a fault — while any other error deserves a line even though
-      // the display sees exactly the same silence.
       Err(err) if err.kind() == ErrorKind::NotFound => {
         debug!("{} is not there to send", path.display());
       }
@@ -779,9 +619,6 @@ async fn serve_static(
   thumbs: &Option<PathBuf>,
   demand: &Demand,
 ) -> io::Result<()> {
-  // The icon is drawn rather than stored, so there is no file to read
-  // for it. It is what iOS puts on the home screen; without one it
-  // screenshots the page instead and letterboxes the result.
   if path == b"/icon.png" {
     return write_http_response(
       stream,
@@ -807,39 +644,7 @@ async fn serve_static(
   }
 }
 
-/// One small copy of a photo, at the same path relative to the thumbnail
-/// folder that the photo has relative to the root, ending `.jpg`. That is how
-/// `photo-collect` names them, and it is [`crate::library::thumb_name`] — the
-/// same rule the generator writes under, because two places agreeing on a file
-/// name is the difference between a wall and a wall of holes. It is also the
-/// only mapping that survives a tree with subfolders: the same relative path
-/// the hide button already preserves.
-///
-/// The requested name is tried first and the `.jpg` name second, so a folder
-/// that really does hold `beach.png` still answers for itself, and only a
-/// photograph with no copy under its own name is looked for under the name the
-/// frame would have made.
-///
-/// The request is never used as a path. It is decoded, split into parts, and
-/// any part that is empty or climbs out of the folder is refused; what is
-/// left then has to resolve to a file the scan would have called a
-/// photograph, inside that folder and nowhere else.
-///
-/// **A tile is sent only for a photo in `final/`.** What this server scans is `final/`
-/// alone, and the names it handed to a display are the ones this route answers for.
-/// A small copy sitting in `thumbs/` whose photograph is not in that scan — an
-/// exclusion, an orphan a move left behind, a file somebody put there by hand — is a
-/// 404. What makes a photo hidden is whether it stands in `final/`, and that decision
-/// belongs to the listing rather than to whether a tile exists; the cache is allowed
-/// to be complete about a photograph nobody may draw.
-///
-/// A copy that is not there is a 404 and nothing more — a tile cannot wait for
-/// a decode — but it is also noted as demand. That is the only way a wall,
-/// which asks for copies by name and never says it is a wall, can tell the
-/// generator where to work next.
-///
-/// Generic over the writer because the route only ever writes a response, and the
-/// test for the gate wants an in-memory stream rather than a socket.
+/// Serve a thumbnail only for a photo in the current listing.
 async fn serve_thumb<S>(
   stream: &mut S,
   relative: &[u8],
@@ -855,24 +660,13 @@ where
   let Some(name) = requested_name(relative) else {
     return serve_404(stream).await;
   };
-  // The gate, before any filesystem work: only the keeper's own spelling or the
-  // registered `.jpg` spelling is allowed. The map is rebuilt from `final/` after
-  // a hide, so a tile whose photograph is no longer listed is never sent.
   if !demand.knows(&name) {
     return serve_404(stream).await;
   }
-  // The `.jpg` name the frame would have written this copy under, for a keeper that
-  // is not a JPEG; for every JPEG it is the name already tried. This is only a
-  // filesystem fallback, never an additional authorization alias.
   let other = crate::library::thumb_name(&name);
   let mut path = thumb_path(dir, &name).await;
-  if path.is_none() {
-    // Not tried when it is the name already tried, which it is for every JPEG — and a
-    // miss is the common case while a library is still being caught up, so the second
-    // resolve would be the whole cost of a refusal, paid per tile per rebake.
-    if other != name {
-      path = thumb_path(dir, &other).await;
-    }
+  if path.is_none() && other != name {
+    path = thumb_path(dir, &other).await;
   }
   let Some(path) = path else {
     demand.looked_at(&name);
@@ -893,16 +687,7 @@ where
   }
 }
 
-/// The file one thumbnail request resolves to, or None when it does not
-/// resolve to a picture inside the folder. `root` arrives canonical, which
-/// is what makes the comparison below mean *inside*: `main` resolved the
-/// folder once, at startup, rather than leaving every tile request to work
-/// out the same answer.
-///
-/// Canonicalizing the target is the check a name cannot make by itself. The
-/// textual refusal of `..` stops a request that says it wants to climb, but
-/// a symbolic link — one file pointed at a picture elsewhere, or one folder
-/// pointed at a whole tree — reaches the same place without ever saying so.
+/// Resolve a thumbnail and verify it stays inside `root`.
 async fn thumb_path(root: &Path, name: &str) -> Option<PathBuf> {
   let path = root.join(name);
   if !crate::library::is_photo(&path) {
@@ -915,13 +700,7 @@ async fn thumb_path(root: &Path, name: &str) -> Option<PathBuf> {
   Some(target)
 }
 
-/// The requested name, or None when it is not a plain relative path.
-///
-/// Percent-escapes are decoded first, because that is what a browser sends
-/// for a name with a space or an accent in it, and validation has to happen
-/// on what the filesystem will see. A decoded `..` is as much a climb as a
-/// written one. A backslash is left alone — on this platform it is a legal
-/// character in a file name, not a separator.
+/// Decode and validate a plain relative path.
 fn requested_name(relative: &[u8]) -> Option<String> {
   let decoded = percent_decoded(relative);
   let text = std::str::from_utf8(&decoded).ok()?;
@@ -936,9 +715,6 @@ fn requested_name(relative: &[u8]) -> Option<String> {
   Some(text.to_string())
 }
 
-/// Percent-decoding, one pass. An escape that is not three valid characters
-/// stays literal, so a name carrying a real `%` — sent as `%25` — survives,
-/// while `%2e%2e` becomes the `..` that the check above then refuses.
 fn percent_decoded(input: &[u8]) -> Vec<u8> {
   let mut out = Vec::with_capacity(input.len());
   let mut i = 0;
@@ -967,8 +743,6 @@ fn hex_value(byte: u8) -> Option<u8> {
   }
 }
 
-/// What to call a picture in the `Content-Type`. Only extensions the scan
-/// takes can reach here, so this is a closed list.
 fn image_type(path: &Path) -> &'static str {
   let ext = path
     .extension()
@@ -978,22 +752,11 @@ fn image_type(path: &Path) -> &'static str {
   match ext.as_str() {
     "png" => "image/png",
     "gif" => "image/gif",
-    // `jpg` and `jpeg`, the only two left standing.
     _ => "image/jpeg",
   }
 }
 
-/// The page files, and what to call each one's type.
-///
-/// An allowlist rather than a read of whatever the request names: the server
-/// has no path handling beyond this, so a prefix match on a directory would
-/// have it hand out the photo tree, the config, and `Cargo.toml` with the same
-/// ease. A new page is a line here and nowhere else.
-///
-/// Every type spells out a charset, including the two scripts. Neither has a
-/// non-ASCII character in its code — the escapes are there for that — but both
-/// carry plenty in their comments, and a script served without one is decoded
-/// by whichever rule the browser happens to reach for.
+/// Allowlist static files and their content types.
 fn static_route(path: &[u8]) -> Option<(&'static str, &'static str)> {
   match path {
     b"/" | b"/index.html" => {
@@ -1031,12 +794,6 @@ where
   .await
 }
 
-/// One writer for every response.
-///
-/// The body goes out after the head rather than being copied into a buffer
-/// beside it, because a body here is a photograph: assembling the two is a
-/// multi-megabyte copy on the way out, and `Connection: close` means there
-/// is no pipelined response waiting behind it for the difference to matter.
 async fn write_http_response<S>(
   stream: &mut S,
   status: &str,
@@ -1074,11 +831,6 @@ fn request_path(head: &[u8]) -> Option<&[u8]> {
     b += 1;
   }
   let path = &head[a + 1..b];
-  // A query string is not part of the path. `/viewer.js?v=2` is the same
-  // file, and answering it with a 404 is a blank page that looks exactly
-  // like a server that never answered. A fragment is not handled because
-  // no client ever sends one: it is stripped by the browser before the
-  // request leaves.
   match path.iter().position(|&c| c == b'?') {
     Some(cut) => Some(&path[..cut]),
     None => Some(path),
@@ -1105,7 +857,6 @@ fn header_value<'a>(
   name: &'a [u8],
 ) -> Option<&'a [u8]> {
   let mut i = 0;
-  // Skip the request line, including its terminator.
   while i < head.len() && head[i] != b'\n' {
     i += 1;
   }
@@ -1151,10 +902,6 @@ fn trim(s: &[u8]) -> &[u8] {
   &s[start..end]
 }
 
-/// Case-insensitive over ASCII, which is the rule for header names and for
-/// the host inside an `Origin`. Paths are not folded anywhere:
-/// `request_path` hands on exactly what arrived and `static_route` matches
-/// it byte for byte, because that is what HTTP says a path is.
 fn eq_ignore_case_ascii(a: &[u8], b: &[u8]) -> bool {
   if a.len() != b.len() {
     return false;
@@ -1180,13 +927,8 @@ mod tests {
     b"GET /viewer.js?v=2 HTTP/1.1\r\nHost: localhost:8124\r\n\r\n";
   const WS_QUERY_REQ: &[u8] =
     b"GET /ws?v=2 HTTP/1.1\r\nHost: localhost:8124\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
-  /// An `Origin` with no `Host` to compare it against, which is a client
-  /// that is not a browser rather than one that is hiding.
   const NO_HOST_ORIGIN: &[u8] = b"GET /ws HTTP/1.0\r\nOrigin: http://anywhere\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
 
-  /// A websocket upgrade naming `Host: localhost:8124` plus whichever
-  /// headers a test is asking about, since which headers arrived is the
-  /// whole of what the origin tests are.
   fn upgrade(extra: &[(&str, &str)]) -> Vec<u8> {
     let mut head =
       b"GET /ws HTTP/1.1\r\nHost: localhost:8124\r\n".to_vec();
@@ -1198,12 +940,6 @@ mod tests {
     head
   }
 
-  /// A browser will open a websocket to any address on the network from any
-  /// page it likes, so the `Origin` it is obliged to send is the only thing
-  /// between a stranger's laptop on the same wifi and the hide button on
-  /// every photo. It costs the displays nothing: a frame's own page names
-  /// this host, and a client that is not a browser sends no `Origin` to
-  /// refuse at all.
   #[test]
   fn an_upgrade_is_answered_only_to_its_own_page() {
     assert!(
@@ -1254,11 +990,6 @@ mod tests {
     assert_eq!(request_path(STATIC_REQ), Some(&b"/viewer.js"[..]));
   }
 
-  // A page missing from the allowlist is a blank screen, and a page on the
-  // list with a name that does not match a file is the same blank screen with
-  // a 200 on it. Both are invisible from the display, which is the only place
-  // either page is ever opened, so the check lives here where a test run sees
-  // it instead.
   #[test]
   fn every_static_route_names_a_file_that_exists() {
     for path in [
@@ -1283,33 +1014,17 @@ mod tests {
     }
   }
 
-  // The exact two things a prefix match would have let through, and one that
-  // only looks like a route.
   #[test]
   fn an_unlisted_path_is_not_a_file() {
     assert_eq!(static_route(b"/../Cargo.toml"), None);
     assert_eq!(static_route(b"/photos/final/keeper.jpg"), None);
     assert_eq!(static_route(b"/selftest.html.bak"), None);
-    // Neither half of the thumbnail route is an allowlisted page: the
-    // folder is reached only through the `/thumbs/` branch, and `/thumbs`
-    // on its own names a directory, which is nothing to serve.
     assert_eq!(static_route(b"/thumbs"), None);
     assert_eq!(static_route(b"/thumbs/trip/beach.jpg"), None);
-    // And every route is matched byte for byte, so there is one rule for
-    // paths rather than one per branch: folding is reserved for header
-    // names. `/WS` used to upgrade while `/Index.html` 404'd.
     assert_eq!(static_route(b"/Index.html"), None);
     assert_eq!(static_route(b"/VIEWER.js"), None);
   }
 
-  /// What `/thumbs/<name>` is willing to turn into a path: a plain
-  /// relative name, subfolders and all, and nothing that climbs.
-  ///
-  /// A climb is refused rather than resolved away — and the name is decoded
-  /// before it is checked, because `%2e%2e` is exactly what a browser sends
-  /// for a `..` it has just escaped. A real `%` arrives as `%25`, so it
-  /// survives one pass of decoding and a stray `%` that is not an escape
-  /// stays literal.
   #[test]
   fn a_thumb_request_is_a_name_and_nothing_else() {
     assert_eq!(
@@ -1337,7 +1052,6 @@ mod tests {
       None,
       "a nul is not a name"
     );
-    // What the client's escaping actually puts on the wire.
     assert_eq!(
       requested_name(b"my%20beach.jpg"),
       Some("my beach.jpg".to_string()),
@@ -1353,7 +1067,6 @@ mod tests {
       Some("100%.jpg".to_string()),
       "a percent that is not an escape stays a percent"
     );
-    // A climb that is only a climb once decoded.
     assert_eq!(
       requested_name(b"%2e%2e/Cargo.toml"),
       None,
@@ -1387,10 +1100,6 @@ mod tests {
     std::fs::write(path, b"x").unwrap();
   }
 
-  /// The check a name cannot make by itself. `requested_name` turns away a
-  /// request that says it wants to climb, but a symbolic link reaches the
-  /// same place without saying anything — and a folder of thumbnails is the
-  /// one branch the server is willing to read outside its allowlist.
   #[cfg(unix)]
   #[tokio::test(flavor = "current_thread")]
   async fn a_thumb_does_not_follow_a_link_out_of_its_folder() {
@@ -1401,8 +1110,6 @@ mod tests {
     let outside = dir.join("outside");
     std::fs::create_dir_all(&thumbs).unwrap();
     std::fs::create_dir_all(&outside).unwrap();
-    // Canonical, because that is the spelling `main` hands down and the
-    // only one the containment check can mean anything against.
     let root = std::fs::canonicalize(&thumbs).unwrap();
     touch(&root, "trip/keeper.jpg");
     let secret = outside.join("secret.jpg");
@@ -1430,8 +1137,6 @@ mod tests {
     std::fs::remove_dir_all(&dir).unwrap();
   }
 
-  /// Only extensions the scan takes reach this, so the closed list is the
-  /// whole story.
   #[test]
   fn a_thumb_is_served_as_what_it_is() {
     assert_eq!(image_type(Path::new("a.jpg")), "image/jpeg");
@@ -1445,9 +1150,6 @@ mod tests {
     assert_eq!(request_path(QUERY_REQ), Some(&b"/viewer.js"[..]));
   }
 
-  // The upgrade arm matches on the path, so a query string has to come
-  // off before the match or `/ws?v=2` falls through to the static files
-  // and answers a display that asked to be upgraded with a 404.
   #[test]
   fn a_query_string_still_reaches_the_websocket() {
     assert_eq!(request_path(WS_QUERY_REQ), Some(&b"/ws"[..]));
@@ -1474,22 +1176,13 @@ mod tests {
   #[test]
   fn names_the_bytes_of_a_request_that_was_not_one() {
     assert_eq!(first_bytes(b""), "nothing sent");
-    // A TLS handshake, which is what https:// looks like here.
     assert_eq!(first_bytes(&[0x16, 0x03, 0x01, 0x02]), "16 03 01 02");
-    // Truncated at sixteen bytes: two hex digits and a space each, less
-    // the last space, plus the ellipsis.
     let long = [0x41u8; 40];
     assert_eq!(first_bytes(&long).len(), 16 * 3 - 1 + 3);
   }
 
-  /// The gate, over a real socket rather than over a helper: a tile whose photograph
-  /// is not in the listing is refused even though the bytes are sitting in `thumbs/`,
-  /// and both spellings of a photo that is in it are served.
   #[tokio::test(flavor = "current_thread")]
   async fn a_thumb_is_sent_only_for_a_photo_in_the_listing() {
-    /// One request, one response, read back as text. An in-memory pair rather than
-    /// a socket: the route writes a response and nothing else, so a duplex proves
-    /// the same thing without needing a listener.
     async fn response(
       thumbs: &Option<PathBuf>,
       demand: &Demand,
@@ -1506,12 +1199,9 @@ mod tests {
     }
 
     let dir = scratch("thumb-gate");
-    // Canonical, because that is the spelling `main` hands down.
     let thumbs = std::fs::canonicalize(&dir).unwrap();
     touch(&thumbs, "keeper.jpg");
     touch(&thumbs, "excluded.jpg");
-    // One photo the scan handed out, under a PNG name: its tile lives at the `.jpg`
-    // spelling, and either spelling has to pass the gate.
     let demand = Demand::new(&[(0, "keeper.png".to_string())]);
     let thumbs = Some(thumbs);
 
@@ -1525,7 +1215,6 @@ mod tests {
       via_keeper.starts_with("HTTP/1.1 200 OK"),
       "the keeper's own spelling reaches the `.jpg` tile: {via_keeper:?}"
     );
-    // The bytes exist, so only the gate can be what refuses them.
     assert!(
       thumbs.as_ref().unwrap().join("excluded.jpg").exists(),
       "the fixture has to be a real file, or the test proves nothing"
@@ -1882,8 +1571,6 @@ mod tests {
     let (search_tx, search_rx) =
       watch::channel::<Option<SearchRequest>>(None);
     let permits = Arc::new(Semaphore::new(1));
-    // Hold the only permit until both requests are queued. The worker must
-    // coalesce them rather than scan and answer the first one.
     let held = permits.clone().acquire_owned().await.unwrap();
     spawn_search_worker(gallery, tx, permits, search_rx);
     search_tx

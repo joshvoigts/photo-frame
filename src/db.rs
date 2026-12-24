@@ -1,10 +1,4 @@
-//! Optional read-only access to photo-collect's metadata database.
-//!
-//! The frame's scanned library remains the source of photo membership. This
-//! module supplies captions and capture/occasion metadata keyed by the
-//! database's `out_path`; paths are matched against the frame's scanned and
-//! canonical spellings by the callers. Non-UTF-8 paths are left to filename
-//! search rather than being lossy.
+//! Read-only photo-collect metadata lookups.
 
 use rusqlite::{Connection, OpenFlags};
 use std::{
@@ -13,17 +7,9 @@ use std::{
   time::Duration,
 };
 
-// Stay below SQLite's traditional 999-variable limit while keeping batches
-// small enough to avoid a single very large statement.
 const PATH_BATCH: usize = 256;
 
-/// Read captions and landmarks without opening the database for writing.
-///
-/// `photo-collect` stores captions in `alt` and places in `landmark`. Keep both
-/// as searchable text, while leaving filenames and library membership to the
-/// frame. Only `photo_paths` are queried, in batches within one read snapshot.
-/// If multiple rows claim one output path, that path is omitted: choosing one
-/// would risk searching with another photo's caption.
+/// Read captions and landmarks for unambiguous current paths.
 pub fn captions(
   path: &Path,
   photo_paths: &[&Path],
@@ -39,9 +25,6 @@ pub fn captions(
   connection.busy_timeout(Duration::from_millis(250))?;
   let transaction = connection.transaction()?;
 
-  // A path can occur more than once when symlinks are scanned. Do not query it
-  // repeatedly or allow batches to overwrite one another. photo-collect stores
-  // paths as TEXT, so never lossy-convert a non-UTF-8 path into a different key.
   let mut seen = HashSet::new();
   let paths: Vec<&Path> = photo_paths
     .iter()
@@ -53,9 +36,6 @@ pub fn captions(
   let mut captions = HashMap::new();
   for batch in paths.chunks(PATH_BATCH) {
     let placeholders = vec!["?"; batch.len()].join(",");
-    // Count every claimant, including rows without a caption. Filtering
-    // captions in WHERE would hide an uncaptioned duplicate and make an
-    // ambiguous path look safe to search.
     let sql = format!(
       "SELECT out_path, alt, landmark FROM photos \
        WHERE out_path IN ({placeholders}) \
@@ -92,12 +72,7 @@ pub fn captions(
   Ok(captions)
 }
 
-/// The capture and occasion facts needed by the frame's occasion wall.
-///
-/// This is deliberately separate from [`captions`]: caption search supports
-/// small test databases and older caption-only schemas, while occasion mode
-/// needs the timestamp and the two occasion tables as well. A path claimed by
-/// more than one photo row is omitted rather than guessing which row owns it.
+/// Capture and occasion facts for one photo.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OccasionMetadata {
   pub taken_at: Option<String>,
@@ -143,21 +118,12 @@ fn parse_taken_at(value: &str) -> Option<bool> {
   )
 }
 
-/// Whether a value is a real photo-collect capture timestamp.
-///
-/// The normalized spelling is `YYYYMMDD-HHMMSS`. The bounds deliberately
-/// match photo-collect's parser, including its allowance for leap second 60.
+/// Whether a value is a normalized photo-collect capture timestamp.
 pub fn usable_taken_at(value: &str) -> bool {
   parse_taken_at(value).unwrap_or(false)
 }
 
-/// Read capture timestamps and occasion labels for the current photo paths.
-///
-/// The label is kept separate from `occasion_id`; the server decides whether a
-/// group is usable. In particular, an unnamed occasion is not turned into a
-/// headed section just because its derived id is present. The read-only
-/// transaction and bounded path batches match caption search, so this never
-/// creates or modifies the photo-collect database.
+/// Read capture timestamps and occasion labels for current paths.
 pub fn occasion_metadata(
   path: &Path,
   photo_paths: &[&Path],

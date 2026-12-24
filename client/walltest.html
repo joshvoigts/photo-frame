@@ -21,9 +21,7 @@
     .fail-line { color: #f88; }
     .note { color: #888; }
 
-    /* The glass viewer.js paints to. It is real rather than stubbed — see the
-       note above the script below — and pinned to a pixel so it is out of the
-       way of the report. */
+    /* Real canvas, hidden from the report. */
     #photo {
       position: fixed;
       left: 0;
@@ -38,15 +36,7 @@
   <h1>wall self-test</h1>
   <p id="summary">running…</p>
   <pre id="log"></pre>
-  <p class="note">
-    The wall: how far it scrolls, which photos a given place in the library
-    puts on the glass, how far a pinch has to travel to commit, what a tap lands
-    on once the wall has moved under it, and when its baked sheet is allowed to
-    be repainted. Everything here is arithmetic and state, so it can be asserted
-    without a finger — but it runs on <code>viewer.js</code> itself, not on a
-    copy of its rules, which is the only way a test catches the wall drifting
-    from the library it is supposed to be made of.
-  </p>
+  <p class="note">Arithmetic and state tests for <code>viewer.js</code> itself.</p>
 
   <canvas id="photo"></canvas>
   <div id="wall-controls" hidden>
@@ -63,17 +53,7 @@
   <div id="info" hidden></div>
 
   <script>
-  // Three things are switched off before `viewer.js` loads, and each one is a
-  // test result rather than a convenience.
-  //
-  // No animation frames and no half-second clock: painting can rebake a
-  // cached sheet or draw a settled wall directly, so a frame landing between
-  // two assertions would change the state the next one asks about. Every
-  // paint here is called by hand.
-  //
-  // No socket: this page tests the wall, not the wire, and a `send` that
-  // answers false is what keeps `prefetch` from marking photos as in flight
-  // that nothing will ever answer for.
+  // Disable animation, timers, and sockets for deterministic tests.
   (function () {
     window.requestAnimationFrame = function () {};
     window.webkitRequestAnimationFrame = function () {};
@@ -84,17 +64,7 @@
   </script>
   <script src="/viewer.js"></script>
   <script>
-  // The same reasoning as `selftest.html`, one file over: `viewer.js` runs in
-  // exactly one browser that matters — an iPad 2 on iOS 9.3 — and that browser
-  // has no module loader, no npm and no test runner. So this is a page.
-  //
-  // `viewer.js` declares everything with `var` and `function` at the top level
-  // of a classic script, which is to say as globals: the wall's own `tiles`,
-  // `cells`, `chooseAt`, `movePinch`, `bake` and `sheetDirty` are what these
-  // assertions read and call, with nothing between them and the page.
-  //
-  // Run it on the display as well as on a laptop:
-  // `http://<host>:8124/walltest.html`.
+  // Run on test devices as well as in Node.
   (function () {
     'use strict';
 
@@ -102,14 +72,8 @@
     var fail = 0;
     var lines = [];
     var logBox = document.getElementById('log');
-    // Independent of the viewer's constant, so a runaway prefetch band cannot
-    // simply redefine the expectation and make this test pass.
     var SLACK_ROWS = 2;
 
-    // Written as it goes rather than once at the end, so a page that throws
-    // part-way down still shows how far it got — on the display, and under
-    // `pnpm test`, where the alternative is an empty report and no clue which
-    // check did the throwing.
     function note(line, bad) {
       lines.push('<span' + (bad ? ' class="fail-line"' : '') + '>' + line + '</span>');
       logBox.innerHTML = lines.join('\n');
@@ -127,8 +91,6 @@
       note('  want: ' + JSON.stringify(want), true);
     }
 
-    // For a number read off an animation in flight, where the frame the clock
-    // is on at the instant of the reading is not the one it started on.
     function nearly(name, got, want, epsilon) {
       epsilon = epsilon || 0.01;
       if (Math.abs(got - want) < epsilon) {
@@ -146,14 +108,6 @@
       check(name, JSON.stringify(got), JSON.stringify(want));
     }
 
-    // ---------------------------------------------------------
-    // A library to point the wall at
-    // ---------------------------------------------------------
-
-    // Names deliberately out of index order (`7` and `20` share no factor, so
-    // every name is distinct over twenty photos). `shuffle` is the listing as
-    // sent and `oldest` is a name sort, so the two have to disagree or the
-    // sort tests prove nothing.
     function nameOf(id) {
       return 'p' + (id * 7) % 20 + '.jpg';
     }
@@ -164,9 +118,6 @@
       return out;
     }
 
-    // Back to a known state, so no test inherits a wall from the one before
-    // it. Most tests use `reset`; the connection tests below call `onWelcome`
-    // with inline messages rather than needing a server or a real library.
     function reset(n, index) {
       listing = [];
       names = {};
@@ -238,11 +189,6 @@
       H = h;
     }
 
-    // The frames the wall draws are canvases scaled to the glass, so the
-    // stand-ins are canvases too: `bake` blits whatever it finds, and a plain
-    // object is not something `drawImage` will take. Nothing here looks at
-    // what is inside one — `fitRect` wants a width and a height, and `openCell`,
-    // `trim` and `bake` only ask whether a tile has a picture at all.
     function frame(w, h) {
       var c = document.createElement('canvas');
       c.width = w;
@@ -264,9 +210,6 @@
       return missing;
     }
 
-    // A restart clears the cache, so it must also clear the id of the last
-    // painted photo. Otherwise a newly fetched neighbor can reuse that id and
-    // be painted while the new current photo is still missing.
     (function () {
       reset(4, 2);
       holdFrames([2]);
@@ -289,9 +232,6 @@
       socket = previousSocket;
     })();
 
-    // A same-library reconnect keeps the photograph and its local place, but
-    // reloads the bytes rather than trusting them across a possible offline
-    // edit.
     (function () {
       reset(4, 1);
       holdFrames([1]);
@@ -320,10 +260,6 @@
       socket = previousSocket;
       hasWelcome = previousHasWelcome;
     })();
-
-    // ---------------------------------------------------------
-    // Persistent rotation and the tap-to-edit overlay
-    // ---------------------------------------------------------
 
     glass(400, 300);
     reset(20, 10);
@@ -468,8 +404,6 @@
         rg.fillStyle = 'rgb(' + colors[i].slice(0, 3).join(',') + ')';
         rg.fillRect(i % 2, Math.floor(i / 2), 1, 1);
       }
-      // The Node harness deliberately has a no-op canvas. Run the pixel
-      // assertions on the display, where the fixture really has pixels.
       if (rg.getImageData(0, 0, 1, 1).data[3] !== 255) return;
       function pixels(image) {
         var context = image.getContext('2d');
@@ -510,14 +444,6 @@
     renderChrome();
     check('expired editing controls stay hidden', hideButton.hidden, true);
 
-    // ---------------------------------------------------------
-    // The wall's geometry, and how far it scrolls
-    // ---------------------------------------------------------
-
-    // The wall is no longer a run of six derived from the prefetch window: it
-    // is the whole order, so the interesting questions are where the rows are,
-    // how far the wall is allowed to go, and whether the rows it paints are the
-    // rows the taps and the fetches agree about.
     glass(1024, 768);
     reset(200, 100);
     check('three across in landscape', wallCols(), 3);
@@ -526,12 +452,6 @@
     glass(1920, 1080);
     check('a wide glass gets more columns, not a gutter', wallCols(), 4);
 
-    // The two things the tile size is now promised to, on every glass in the
-    // list rather than the one the frame happens to be standing on: two whole
-    // rows of photographs are visible — which sizing by the columns alone did
-    // not give a 1920x1080 display, where it showed a row and a half — and
-    // what the height rule leaves over is spent on the gutters, so the wall
-    // is centred rather than hung off the left edge.
     (function () {
       var thin = [];
       var lopsided = [];
@@ -548,7 +468,6 @@
         var h = glasses[i][1];
         glass(w, h);
         reset(200, 0);
-        // The bottom of the second row, against the bottom of the wall.
         if (2 * wallTile() + 2 * wallPad() > wallBox() + 1e-9) {
           thin.push(w + 'x' + h + ': only ' +
             ((wallBox() - 2 * wallPad()) / wallStep()).toFixed(2) + ' rows');
@@ -556,8 +475,6 @@
         if (wallCols() < wallMinCols()) {
           thin.push(w + 'x' + h + ': ' + wallCols() + ' columns');
         }
-        // The right edge of the last column, and what is left of the glass
-        // after it: one gutter, no more and no less.
         var right = wallGap() + (wallCols() - 1) * wallStepX() + wallTile();
         if (right > w + 1e-9 || w - right > wallStepX()) {
           lopsided.push(w + 'x' + h + ': ends at ' + right.toFixed(1) +
@@ -574,8 +491,6 @@
     check('a library of two hundred is twenty rows deep', wallHeight(),
       wallPad() + 67 * wallStep());
 
-    // The one case the old wall was the whole of: a library short enough that
-    // every photo is on the glass at once, and there is nothing to scroll.
     reset(6, 0);
     check('a wall that fits has nowhere to go', wallMax(), 0);
     check('and shows all six', cells().length, 6);
@@ -587,8 +502,6 @@
     check('which the keyboard is told about', zoom, 0);
     check('and does not animate into', zooming, null);
 
-    // The far end, exactly: the last row's bottom edge against the bottom of
-    // the wall, which is where scrolling stops and the rubber band starts.
     (function () {
       var bad = [];
       var sizes = [7, 20, 200];
@@ -609,15 +522,6 @@
       same('the far end is the last row, on every glass', bad, []);
     })();
 
-    // ---------------------------------------------------------
-    // The rows the wall paints, and the ones it does not
-    // ---------------------------------------------------------
-
-    // A wall over a big library has to cost the same however far it is
-    // scrolled: a handful of cells, never the whole order. The band is the
-    // rows on the glass plus `SLACK_ROWS` either side, fetched so incoming
-    // rows are already on hand when the scroll reaches them. At the ends of
-    // the library the slack rows clamp away.
     (function () {
       var bad = [];
       check('the wall uses two rows of thumbnail lead time',
@@ -668,9 +572,6 @@
       same('a wall of four thousand fetches a bounded slack band', bad, []);
     })();
 
-    // The rows are the order, in order, from the first photo to the last — no
-    // wrapping and no repeats, which is what a scroll needs and what a wall
-    // built on the paging window used to do instead.
     (function () {
       var bad = [];
       glass(1024, 768);
@@ -696,9 +597,6 @@
       wallScroll = 0;
     })();
 
-    // Cells are placed by the scroll, not by the photo on the glass: two walls
-    // of the same library two rows apart have to disagree about where the tiles
-    // are and agree about which photo is in each one.
     (function () {
       glass(1024, 768);
       reset(200, 0);
@@ -720,10 +618,6 @@
       same('one row down is one row of photos up', bad, []);
     })();
 
-    // ---------------------------------------------------------
-    // Scrolling the wall
-    // ---------------------------------------------------------
-
     glass(1024, 768);
     reset(200, 0);
 
@@ -731,9 +625,6 @@
       return { touches: [{ clientX: 100, clientY: y }] };
     }
 
-    // A finger drags the wall, and the wall follows it — less the play a
-    // choice is allowed, which is spent before the wall knows which of the two
-    // it is being asked for.
     zoom = 1;
     startScroll(touchAt(400));
     moveScroll(touchAt(400 - 200));
@@ -745,7 +636,6 @@
       wallScroll, 200 - TAP);
     check('and sends nothing coasting', wallGlide, null);
 
-    // Pulling past either end moves the wall, but only so hard.
     reset(200, 0);
     zoom = 1;
     startScroll(touchAt(400));
@@ -765,8 +655,6 @@
     endScroll();
     check('and back', wallGlide.to, wallMax());
 
-    // A choice and a scroll are the same finger, told apart by how far it went.
-    // Under the distance a choice is allowed, the wall does not move at all.
     glass(1024, 768);
     reset(200, 0);
     zoom = 1;
@@ -785,9 +673,6 @@
     check('and the wall it lifted in front of is the one it opened',
       view.index, target.i);
 
-    // Past that distance it is a scroll, and the same tap position means
-    // nothing: the library moved under the finger, so the photo it landed on
-    // is not the photo it touched.
     reset(200, 0);
     zoom = 1;
     bake();
@@ -798,8 +683,6 @@
     check('a drag scrolls rather than chooses', wallScroll, 40 - TAP);
     check('and opens nothing', zooming, null);
 
-    // A flick is what a long library is for: the wall keeps the speed the
-    // finger had and covers ground.
     reset(200, 0);
     zoom = 1;
     startScroll(touchAt(400));
@@ -820,8 +703,6 @@
     check('a finger held still before it lifts carries nothing',
       wallGlide, null);
 
-    // A horizontal drag is neither a tile choice nor a vertical scroll. It
-    // must not manufacture a vertical offset while spending the tap play.
     (function () {
       reset(200, 0);
       zoom = 1;
@@ -847,22 +728,15 @@
       onTouchEnd({ touches: [] });
     })();
 
-    // `Esc`, a spread and a second finger all take the wall out of the coast's
-    // hands where the coast actually got to, not where it started.
     reset(200, 0);
     zoom = 1;
     wallScroll = 10;
     wallGlide = { from: 10, to: 900, at: now() - 100, ms: 1000 };
     var mid = scrollNow();
     catchScroll();
-    // The coast keeps moving between the two clock reads, so allow a few
-    // pixels for the time catchScroll takes rather than testing its speed.
     nearly('a caught coast stops where it was', wallScroll, mid, 5);
     check('and stops being a coast', wallGlide, null);
 
-    // The wall is a picture of a place in the library, so a wall that has been
-    // scrolled has to be repainted. A dirty settled wall is drawn directly;
-    // a pinch still waits for a cached sheet rather than rebaking mid-gesture.
     reset(200, 0);
     zoom = 1;
     bake();
@@ -875,16 +749,12 @@
     pinch = null;
     paint();
     check('a dirty settled wall draws directly without rebaking', sheetDirty, true);
-    // `cells()[0]` is the slack row above the glass, so the first row that
-    // is actually on it is the first one whose bottom edge is past 0.
     var firstOnGlass = null;
     for (var fi = 0; fi < cells().length; fi++) {
       if (cells()[fi].y + cells()[fi].h > 0) { firstOnGlass = cells()[fi]; break; }
     }
     same('the wall is painted where it was scrolled to', firstOnGlass.i > 0, true);
 
-    // The keyboard and the wheel move the wall without a finger, and only
-    // while the wall is the thing on the glass.
     reset(200, 0);
     zoom = 1;
     onKeyDown({ key: 'ArrowDown' });
@@ -965,19 +835,12 @@
     check('catching a gesture applies pending wheel input', wallScroll, 40);
     check('and clears the pending delta', wheelDelta, 0);
 
-    // A glass that changes shape — a rotation, a window dragged wider — moves
-    // the ends of the wall. A scroll left past the new end would put every
-    // tile off the glass.
     reset(200, 0);
     zoom = 1;
     wallScroll = 99999;
     resize();
     check('a resized glass pulls the wall back inside', wallScroll, wallMax());
 
-    // A wall opened after a long scroll opens on the photo the glass was
-    // showing, not on the first row of the library: the pinch has to have that
-    // photo's cell to fly it into, or the handover is a fade to a grid that has
-    // moved on without it.
     (function () {
       glass(1024, 768);
       reset(200, 150);
@@ -992,15 +855,10 @@
         cellOf(current()) !== null, true);
     })();
 
-    // But not by dragging the wall back to the middle every time. Closing the
-    // wall for a look at a photo and opening it again should show the wall
-    // where it was left, or a wall you cannot leave scrolled is a wall you
-    // cannot browse.
     glass(1024, 768);
     reset(200, 30);
     view.index = 30;
     zoom = 1;
-    // A scroll that already has row 10 — the photo's row — on the glass.
     wallScroll = wallPad() + 10 * wallStep() - 100;
     showCurrent();
     check('a wall already showing its photo stays where it was',
@@ -1018,13 +876,6 @@
       wallPad() + r190 * wallStep() - wallScroll + wallTile() <= wallBox(),
       true);
 
-    // ---------------------------------------------------------
-    // When the baked wall is allowed to be repainted
-    // ---------------------------------------------------------
-
-    // A cached sheet is spent once when the second finger lands. Rebaking
-    // mid-pinch is the frame cost the design exists to avoid; a dirty settled
-    // wall instead draws directly and leaves that sheet invalid for later.
     glass(1024, 768);
     reset(20, 10);
     bake();
@@ -1039,9 +890,6 @@
     paint();
     check('a still dirty wall draws directly too', sheetDirty, true);
 
-    // An offscreen sheet can have queued draws when drawWall blits it during
-    // a transition. The one-pixel read flushes that cached sheet; direct
-    // scroll frames do not use this path. It is not a pixel assertion.
     (function () {
       glass(1024, 768);
       reset(20, 10);
@@ -1058,9 +906,6 @@
       check('a baked wall is flushed before it is blitted', reads, 1);
     })();
 
-    // A dirty settled wall must not pay for the offscreen flush on every
-    // wheel or touch frame. Draw its tiles to the visible canvas instead and
-    // leave the cached sheet invalid for the next pinch or handoff.
     (function () {
       glass(1024, 768);
       reset(20, 10);
@@ -1099,10 +944,6 @@
       check('direct drawing leaves the cached sheet invalid', sheetDirty, true);
     })();
 
-    // A wall coasting up the library is repainted every frame of itself, on
-    // nothing but the fact that it is moving. Waiting for a flag set once at
-    // the start of the coast would blit the sheet from the top of the library
-    // at the bottom of it.
     reset(200, 0);
     zoom = 1;
     bake();
@@ -1115,10 +956,6 @@
     wallGlide = null;
     wallScroll = 0;
 
-    // A swipe no longer owes the sheet anything. The wall is the order, not a
-    // window on the order, so moving the photo on the glass does not move a
-    // single tile — which is the difference between this wall and the one that
-    // used to be a picture of the six nearest photos.
     reset(20, 10);
     bake();
     advance(1);
@@ -1140,11 +977,6 @@
     land();
     check('a real page does cancel a tile choice', pendingOpen, null);
 
-    // The full-size bitmaps are kept for the slides either side of the glass
-    // and nothing else, but the small copies are kept for whatever the wall is
-    // looking at — and a wall scrolled deep into the library is looking at
-    // photos nowhere near the slideshow's window. Dropping them would blank the
-    // wall a row at a time and ask for every one again.
     (function () {
       var bad = [];
       var glasses = [[1024, 768], [768, 1024]];
@@ -1167,9 +999,6 @@
       same('the wall keeps the copies it is showing', bad, []);
     })();
 
-    // And once the wall is shut, none of them are wanted: what is left of the
-    // trimming rule is the slideshow's window, which is what keeps a display
-    // that browses for a week from holding a small copy of the library.
     reset(400, 0);
     zoom = 1;
     wallScroll = wallMax();
@@ -1181,13 +1010,6 @@
     check('a closed wall gives its copies back', thumbs.has(far[0].id), false);
     check('and the record of asking for them', thumbAsked[far[0].id], undefined);
 
-    // A rule nothing runs is not a rule. While the wall is up the slideshow is
-    // held, so its window never moves, so no full-size photo lands, so the
-    // arrival that would have trimmed never happens — and a browse down a long
-    // library would hold the copy of every tile that ever scrolled past, a
-    // decoded bitmap apiece, for the rest of the page's life. So this drives a
-    // real coast the way the clock would, with nothing calling `trim` by hand,
-    // and asks whether the copies on hand stayed the size of the wall.
     (function () {
       glass(1024, 768);
       reset(400, 0);
@@ -1197,12 +1019,8 @@
       var walked = {};
       wallGlide = { from: 0, to: wallMax(), at: now(), ms: 20000 };
       while (wallGlide) {
-        // No frames to wait for: the harness's `requestAnimationFrame` is
-        // inert, so the coast is advanced by moving where it started.
         wallGlide.at -= 500;
         step();
-        // What an answer looks like. `askThumb` latched the request against
-        // the id, so the copy arriving is `thumbs` gaining that id.
         for (var askedId in thumbAsked) {
           thumbs.set(+askedId, frame(200, 150));
         }
@@ -1212,25 +1030,14 @@
       }
       var howMany = 0;
       for (var p in walked) howMany += 1;
-      // All three matter: without the first two, a wall that filled nothing at
-      // all would pass the last for exactly the wrong reason.
       check('a coast walks most of a four-hundred-photo library',
         howMany > 200, true);
       check('and fills the tiles it walks past', worst >= wallCols(), true);
-      // The band is four rows on the glass plus `SLACK_ROWS` either
-      // side, plus the slideshow's own window, which keeps its copies beside
-      // the wall for as long as they are near it.
       check('while holding a wall of copies, not a library of them',
         worst <= wallCols() * (4 + 2 * SLACK_ROWS) + KEEP * 2 + 2, true);
       wallScroll = 0;
     })();
 
-    // The frame making copies on its own time means a wall is routinely open
-    // over photographs whose small copy does not exist yet — and the whole
-    // point of announcing one when it lands is that the tile that asked for it
-    // is the one that gets it. `askThumb` latches before it asks, so without
-    // that announcement a person who opened the wall over a library still being
-    // processed would watch it fill only after a reload.
     (function () {
       reset(20, 3);
       view.thumbs = true;
@@ -1242,23 +1049,17 @@
         thumbAsked[cell.id],
         true
       );
-      // The announcement, as the server sends it.
       onThumb(cell.id);
       check(
         'a copy that lands clears the record of asking',
         thumbAsked[cell.id],
         undefined
       );
-      // Marked and painted both: a sheet at rest rebakes only when it is
-      // marked, and only paints when something asks it to.
       check('and the wall is marked for rebaking', sheetDirty, true);
       bake();
       check('so the wall asks for it again', thumbAsked[cell.id], true);
     })();
 
-    // A burst of image onload events must not become one paint that draws
-    // every new bitmap. The paint is stubbed here so this tests scheduling,
-    // not the wall's geometry; step() is the frame boundary in the viewer.
     (function () {
       reset(20, 0);
       zoom = 1;
@@ -1290,8 +1091,6 @@
       paint = realPaint;
     })();
 
-    // Request creation is the other half of the burst: a bake may discover
-    // a whole band of missing copies, but only one Image may start per frame.
     (function () {
       glass(400, 300);
       reset(20, 0);
@@ -1311,8 +1110,6 @@
       window.Image = realImage;
     })();
 
-    // Requests already queued for an old scroll position must not leak into
-    // the new band, and their visibility priority must be refreshed.
     (function () {
       glass(400, 300);
       reset(200, 0);
@@ -1348,8 +1145,6 @@
       window.Image = realImage;
     })();
 
-    // The last close frame must not start more thumbnail work. Cancelling the
-    // queued work must also dirty the cached sheet for the next opening.
     (function () {
       glass(400, 300);
       reset(20, 0);
@@ -1370,10 +1165,6 @@
       window.Image = realImage;
     })();
 
-    // The slack rows are not drawn, but they are fetched: a bake at the top
-    // of the wall asks for the rows below the glass, and a bake partway down
-    // asks for the rows above it, so scrolling into them finds the copies
-    // already on hand.
     (function () {
       glass(1024, 768);
       reset(200, 0);
@@ -1395,9 +1186,6 @@
       wallScroll = 0;
     })();
 
-    // Background announcements for a photo this display did not request are
-    // not a reason to rebuild the sheet. The server sends these for its whole
-    // first pass, including photos outside the current wall.
     (function () {
       reset(20, 3);
       view.thumbs = true;
@@ -1414,8 +1202,6 @@
       );
     })();
 
-    // A closed wall is marked dirty so reopening cannot reuse a black tile,
-    // but it does not schedule a paint for the photograph view.
     reset(20, 3);
     view.thumbs = true;
     zoom = 0;
@@ -1426,16 +1212,6 @@
     check('a closed wall is marked for rebaking', sheetDirty, true);
     check('but does not queue a repaint', queued, false);
 
-    // ---------------------------------------------------------
-    // The cells, and what a tap lands on
-    // ---------------------------------------------------------
-
-    // Every cell has to fit the glass along its horizontal edge, and no two
-    // may overlap or a tap could answer for the wrong photo. Rows are cut by
-    // the strip rather than stopping at it — the wall scrolls under it — so a
-    // cell may run past the box, and only the part the strip covers is hidden.
-    // The slack rows either side are wholly off the glass, which is the point
-    // of them, so vertical position is only checked to keep the band bounded.
     function checkCells(name) {
       var bad = [];
       var aboveY = [], belowY = [];
@@ -1500,19 +1276,12 @@
     check('one photo is one cell', sheetCells.length, 1);
     checkCells('on the smallest glass in the house');
 
-    // Half a row showing at the bottom of the glass is not a mistake: it is
-    // the only thing on the wall that says there is more library below.
     glass(1024, 768);
     reset(200, 0);
     bake();
     check('a wall with somewhere to go hangs a row over the strip',
       wallMax() > 0 && sheetCells.length > 3 * 2, true);
 
-    // The tap and the tile are the same arithmetic run twice, forwards and
-    // back: the middle of every cell has to answer for that cell's photo, at
-    // every place the wall has been scrolled to. Only cells whose middle is
-    // above the controls strip count — the strip is a control, and the slack
-    // row below is fetched but not reachable.
     (function () {
       var bad = [];
       glass(1024, 768);
@@ -1524,15 +1293,11 @@
         bake();
         for (var i = 0; i < sheetCells.length; i++) {
           var cell = sheetCells[i];
-          // Only the cells with a middle a finger could actually reach: the
-          // slack row below sits under the controls strip, and the slack row
-          // above is already off the glass.
           if (cell.y + cell.h / 2 < 0 || cell.y + cell.h / 2 >= wallBox()) {
             continue;
           }
           view.index = 0;
           zooming = null;
-          // This arithmetic test uses the cached path, which closes at once.
           holdFrames([cell.id]);
           chooseAt(cell.x + cell.w / 2, cell.y + cell.h / 2);
           if (view.index !== cell.i) {
@@ -1548,16 +1313,10 @@
       wallScroll = 0;
     })();
 
-    // A tile whose photo has never been fetched opens just the same. The wall
-    // is the library now, and a thumbnail is a promise about a picture rather
-    // than the picture: the tap asks for the bytes, and `reveal` puts them on
-    // the glass when they land.
     reset(200, 0);
     zoom = 1;
     bake();
     check('nothing is held to begin with', cache.size, 0);
-    // The deepest tile that is properly on the glass, not the slack row
-    // below it.
     var deep = null;
     for (var d = 0; d < sheetCells.length; d++) {
       if (sheetCells[d].y + sheetCells[d].h / 2 < wallBox()) deep = sheetCells[d];
@@ -1574,8 +1333,6 @@
     finishPendingOpen(deep.id);
     check('a late arrival does not close the cancelled wall', zooming, null);
 
-    // A tile whose full image is still loading must not start a neighbourhood
-    // prefetch on the clock while the wall remains settled.
     (function () {
       reset(20, 0);
       zoom = 1;
@@ -1595,9 +1352,6 @@
       socket = previousSocket;
     })();
 
-    // A cached tile handoff updates one cell in the existing sheet. Rebuilding
-    // the whole wall here would put a screenful of blits on the main thread
-    // just as the expansion starts, which is the old-iPad stall this avoids.
     (function () {
       reset(20, 0);
       holdFrames(ids(20));
@@ -1613,8 +1367,6 @@
       check('a cached tile handoff repaints only one cell', draws, 1);
     })();
 
-    // A handoff must preserve the same opaque strip as a full bake, even
-    // when the chosen cell is only partly above the controls.
     (function () {
       glass(1024, 768);
       reset(20, 0);
@@ -1649,9 +1401,6 @@
         stripFills, 1);
     })();
 
-    // Closing over a tile must wait for its full-size bitmap, then animate
-    // that bitmap rather than the last full-size photo or a thumbnail. The
-    // first photo is scrolled off the baked wall in this slow-arrival case.
     reset(200, 0);
     holdFrames([0]);
     shown = 0;
@@ -1730,8 +1479,6 @@
     check('the settled view also uses the full-size bitmap',
       finalFrames[finalFrames.length - 1], full);
 
-    // A primary mouse press is explicit intent to open a tile. It warms one
-    // full image without choosing the tile; the later click still does that.
     glass(1024, 768);
     reset(20, 0);
     zoom = 1;
@@ -1777,9 +1524,6 @@
     check('and closes over the full image', zooming.to, 0);
     socket = previousSocket;
 
-    // A full-size photo can arrive in the background while the photo view is
-    // up. Even when that arrival does not need a paint, it must dirty a clean
-    // cached wall so the next wall opening cannot keep an old black tile.
     (function () {
       glass(1024, 768);
       reset(20, 0);
@@ -1802,8 +1546,6 @@
       decodePhoto = oldDecode;
     })();
 
-    // A failed decode is latched against automatic prefetch, but an explicit
-    // tile open is a fresh request and can recover when the file is readable.
     (function () {
       glass(1024, 768);
       reset(20, 0);
@@ -1835,8 +1577,6 @@
       }
       check('automatic prefetch does not retry a failed decode', automaticRetries, 0);
 
-      // Return to a settled wall with the same photo still selected. The
-      // explicit choice must be allowed to retry even though ticks do not.
       zoom = 1;
       zooming = null;
       decodePhoto = function (bytes, type, callback) {
@@ -1858,9 +1598,6 @@
       socket = previousSocket;
     })();
 
-    // A settled wall may have been drawn directly since the last cached bake.
-    // Closing must refresh that stale sheet before the zoom animation starts,
-    // while still preferring the current full photo for its cell.
     (function () {
       glass(1024, 768);
       reset(200, 15);
@@ -1878,8 +1615,6 @@
       check('the close animation still starts', zooming.to, 0);
     })();
 
-    // Catching no scroll must not dirty a clean sheet: a tile handoff may
-    // already have updated it, and closing should reuse it.
     (function () {
       glass(1024, 768);
       reset(20, 0);
@@ -1898,8 +1633,6 @@
       check('the clean close still starts', zooming.to, 0);
     })();
 
-    // Catching a coast can invalidate even a sheet that was marked clean;
-    // closing must bake at the caught position before starting the animation.
     (function () {
       glass(1024, 768);
       reset(200, 15);
@@ -1922,8 +1655,6 @@
       check('the caught close still starts', zooming.to, 0);
     })();
 
-    // A touch that began while the wall was closing must not choose a cell
-    // after the wall has become the photo view again.
     (function () {
       glass(1024, 768);
       reset(20, 0);
@@ -1943,7 +1674,6 @@
       check('release after closing leaves no deferred choice', pendingOpen, null);
     })();
 
-    // Opening the already-current cached tile needs no neighbourhood fetch.
     (function () {
       glass(1024, 768);
       reset(20, 0);
@@ -1974,8 +1704,6 @@
       socket = previousSocket;
     })();
 
-    // A pinch released directly at the photo has no animation completion.
-    // It must finish the close just like an animated one.
     (function () {
       glass(1024, 768);
       reset(20, 0);
@@ -2000,7 +1728,6 @@
       socket = previousSocket;
     })();
 
-    // The padding between cells belongs to no photo.
     reset(200, 0);
     zoom = 1;
     bake();
@@ -2010,18 +1737,12 @@
     check('a tap between two cells chooses nothing', view.index, 0);
     check('and does not change the order', sort, 0);
 
-    // Below the last photo is the black at the end of the wall, and a tap in
-    // it is not a tap on the first photo of the next revolution.
     reset(6, 0);
     zoom = 1;
     bake();
     chooseAt(W / 2, wallBox() - 2);
     check('the end of a short wall holds nothing', view.index, 0);
 
-    // Nothing on the wall marks a photo as the one the slideshow is on. It is a
-    // wall for looking at, and a ring round one tile asks a question nobody is
-    // asking — so the bake must not draw one, whatever the index is. The sheet
-    // is its own canvas, so its own context is the one to watch.
     (function () {
       reset(20, 10);
       holdFrames(ids(20));
@@ -2036,8 +1757,6 @@
       check('no tile is outlined on the wall', stroked, 0);
     })();
 
-    // The select is the sort control and the only place the active order is
-    // shown. The old canvas strip is not a hidden second control.
     reset(20, 10);
     zoom = 1;
     bake();
@@ -2056,8 +1775,6 @@
     chooseAt(W / 2, H - 2);
     check('the controls strip does not change the order', sort, 0);
 
-    // Changing order moves the selected photo to a new row. The wall must
-    // follow that photo rather than leaving the old scroll offset behind.
     (function () {
       glass(1024, 768);
       reset(200, 19);
@@ -2081,9 +1798,6 @@
       check('and returning to shuffle keeps it in view', selectedVisible(), true);
     })();
 
-    // Select elements can emit `input` before `change` on touch browsers.
-    // Exercise the registered input handler, then make sure paging still uses
-    // the order that the wall just displayed.
     reset(20, 10);
     zoom = 1;
     sortBox.value = 'oldest';
@@ -2105,8 +1819,6 @@
     sortBox.dispatchEvent(changeEvent);
     check('the select change handler still works', sort, 2);
 
-    // A sort or a new query can arrive while the wall is still coasting. Stop
-    // that motion against the old list before the new list changes its bounds.
     reset(200, 0);
     zoom = 1;
     wallScroll = 10;
@@ -2124,9 +1836,6 @@
     check('searching stops an old coast', wallGlide, null);
     check('searching leaves a valid scroll', wallScroll <= wallMax(), true);
 
-    // Searching filters only the wall, not the slideshow's complete order or
-    // its current photo. The server response replaces the local name matches,
-    // and an answer for an older query is ignored.
     same('quoted phrases stay one grep term',
       queryTerms('"harbour bridge" DUSK'), ['harbour bridge', 'dusk']);
     same('an escaped space stays in a term',
@@ -2138,7 +1847,6 @@
     same('whitespace-only phrases disappear',
       queryTerms('"   "'), []);
     reset(20, 10);
-    // EXIF is for the info plate, not the local filename preview.
     metas.set(7, [{ label: 'Caption', value: 'caption' }]);
     query = 'caption';
     searchMatches = localMatches(query);
@@ -2178,8 +1886,6 @@
     searchMatches = localMatches(query);
     same('clearing the query restores every photo', wallOrder(), ids(20));
 
-    // A native change event is also fired when the search field loses focus.
-    // It must not repeat a completed search or invalidate an unchanged wall.
     (function () {
       reset(20, 10);
       zoom = 1;
@@ -2191,7 +1897,6 @@
       };
       searchBox.value = nameOf(7);
       onSearchInput();
-      // Simulate the debounce and its completed server response having settled.
       searchTimer = null;
       searchSent = 0;
       searchPending = false;
@@ -2202,7 +1907,6 @@
       check('and leaves the completed wall clean', sheetDirty, false);
       check('and does not schedule another paint', queued, false);
 
-      // A real edit still takes the immediate-submit path on change.
       searchBox.value = nameOf(8);
       onSearchChange();
       check('a changed search still submits', sent.length, 1);
@@ -2219,10 +1923,6 @@
     check('the controls appear on the wall', wallControls.hidden, false);
     check('the select shows the active order', sortBox.value, SORTS[sort]);
 
-    // The two name orders, checked as orderings rather than against a named
-    // photo: the fixtures' names are `p0.jpg`, `p1.jpg`, `p10.jpg` in that
-    // string order, which is not the numeric one, and that is the point — a
-    // name sort is exactly as chronological as the names happen to be.
     function ordered(list, forwards) {
       for (var i = 1; i < list.length; i++) {
         var before = names[list[i - 1]];
@@ -2247,12 +1947,6 @@
     same('shuffle is the listing as sent', order, ids(20));
     check('which also stays on its photo', current(), 5);
 
-    // ---------------------------------------------------------
-    // The pinch
-    // ---------------------------------------------------------
-
-    // Two fingers and one number: half the spread covers the whole way, and a
-    // release past halfway commits to whichever end it was heading for.
     function touch(from, to) {
       return {
         touches: [
@@ -2293,8 +1987,6 @@
     pinch = null;
     zooming = null;
 
-    // Paging and the wall are never both possible, and a cell is only chosen
-    // from a wall that has stopped moving.
     reset(20, 10);
     check('a photo is not browsing', browsing(), false);
     check('and is not at the wall', atWall(), false);
@@ -2313,8 +2005,6 @@
     pinch = null;
     zoom = 0;
 
-    // Esc is a view change even when the photo's editing overlay is up.
-    // Opening the wall dismisses that overlay as part of the same action.
     (function () {
       reset(20, 10);
       setEditing(true);
@@ -2327,9 +2017,6 @@
         hideButton.hidden && rotateButton.hidden, true);
     })();
 
-    // The keyboard gets the same wall, and has to grab the animation where it
-    // actually is: `zoom` stays at zero until the travel lands, so a closing
-    // that starts from the settled number is a no-op mid-open.
     reset(20, 10);
     onKeyDown({ key: 'Escape' });
     check('Esc opens the wall', zooming.to, 1);
@@ -2347,7 +2034,6 @@
     zooming = null;
     zoom = 1;
 
-    // The editing controls belong to one photo, so they go away with the glass.
     renderChrome();
     check('the editing controls go with the wall', hideButton.hidden, true);
     check('and nothing is hideable from the wall', settled(), false);
@@ -2360,14 +2046,6 @@
     renderChrome();
     check('closing editing makes the photo chromeless again', hideButton.hidden, true);
 
-    // ---------------------------------------------------------
-    // A wall left alone
-    // ---------------------------------------------------------
-
-    // The wall is a detour, and it takes itself back to being a frame once
-    // whoever opened it has stopped — for as long as a swipe holds the
-    // slideshow, with a floor so `PHOTO_PAUSE=0` cannot take it away before
-    // anyone has read a tile.
     reset(20, 10);
     zoom = 1;
     touchedAt = now();
@@ -2389,7 +2067,6 @@
     check('and then it closes', zooming.to, 0);
     zooming = null;
 
-    // A swipe's hold is the wall's hold, whichever the server set it to.
     view.pause_ms = 90000;
     zoom = 1;
     touchedAt = now() - 89000;
@@ -2400,8 +2077,6 @@
     check('and no longer', zooming.to, 0);
     zooming = null;
 
-    // A want that produces no frame gets a bounded automatic retry. A decode
-    // that actually failed keeps its different, explicit-retry latch.
     (function () {
       glass(1024, 768);
       reset(20, 0);
@@ -2458,7 +2133,6 @@
       socket = previousSocket;
     })();
 
-    // A frame that has arrived but is still decoding is not a silent want.
     (function () {
       glass(1024, 768);
       reset(20, 0);
@@ -2502,8 +2176,6 @@
       socket = previousSocket;
     })();
 
-    // A search that never answers gets the same bounded wait as a silent
-    // photo want, rather than disabling the wall's idle close forever.
     (function () {
       reset(20, 0);
       zoom = 1;
@@ -2516,10 +2188,6 @@
       check('and forgets its request id', searchSent, 0);
     })();
 
-    // ---------------------------------------------------------
-    // Occasions and the year rail
-    // ---------------------------------------------------------
-
     (function () {
       glass(1024, 768);
       reset(10, 0);
@@ -2529,7 +2197,6 @@
         { i: 2, t: '20240101-020000', o: 'a', l: 'Alpha' },
         { i: 3, t: '20240101-030000', o: 'a', l: 'Alpha' },
         { i: 4, t: '20240101-040000', o: 'a', l: 'Alpha' },
-        // An id without a label is an ordinary photo, not a section.
         { i: 5, t: '20240102-010000', o: 'unnamed' },
         { i: 6, t: '20240102-020000', o: 'b', l: 'Beta' },
         { i: 7, t: '20240102-030000', o: 'b', l: 'Beta' },
@@ -2551,8 +2218,6 @@
       check('four photos in three columns leave a partial row', layout.blocks[1].rows, 2);
       check('an unnamed occasion has no group', layout.blocks[2].group, null);
 
-      // Walking the whole wall must still reach every photo exactly once in
-      // the union of the visible bands, despite the extra header rows.
       var seen = {};
       for (var y = 0; y <= wallMax(); y += wallStep()) {
         wallScroll = y;
@@ -2565,7 +2230,6 @@
       for (var i = 0; i < 10; i++) if (!seen[i]) missing.push(i);
       same('occasion headers do not hide any photos', missing, []);
 
-      // Hit testing uses the same variable-height layout as drawing.
       var alpha = layout.blocks[1];
       wallScroll = alpha.photoTop - wallPad();
       var alphaCells = cells();
@@ -2594,7 +2258,6 @@
       for (var i = 0; i < stops.length; i++) years.push(stops[i].year);
       same('the year rail follows capture years', years, ['2023', '2024', '2025']);
 
-      // A finger scroll is still a scroll, not a reason to remove the rail.
       onTouchStart({ touches: [{ clientX: 100, clientY: 500 }] });
       onTouchMove({
         touches: [{ clientX: 100, clientY: 400 }],
@@ -2619,8 +2282,6 @@
       check('a year label is clickable',
         yearAt(items[0].x + 2, items[0].y + 2), '2023');
 
-      // The canvas uses the same rectangles for hover and for clicking. A
-      // hovered non-current year must get its own fill, not just a cursor.
       var hoverItem = items[1];
       var hoverFills = 0;
       var realFillRect = g.fillRect;
@@ -2657,7 +2318,6 @@
       drawOverlays();
       check('the occasion wall and year rail complete a draw', sheetDirty, false);
 
-      // Dates, not ids or filename order, drive the occasion ordering.
       reset(3, 0);
       onOccasions([
         { i: 0, t: '20240103-000000' },
@@ -2668,7 +2328,6 @@
       applySort(0);
       same('occasion sorting uses capture timestamps', order, [1, 2, 0]);
 
-      // Without a snapshot the new order is not merely empty: it is refused.
       reset(2, 0);
       setSort(3);
       check('occasion sort is unavailable without metadata', sort, 0);
@@ -2677,7 +2336,6 @@
       check('a snapshot without dates also leaves it disabled',
         occasionOption.disabled, true);
 
-      // Invalid or missing dates are ordinary undated photos, never groups.
       reset(2, 0);
       onOccasions([
         { i: 0, t: 'sometime in june', o: 'bad', l: 'Bad' },
@@ -2699,7 +2357,6 @@
         occasionOption.disabled, true);
       check('a snapshot with no real dates clears metadata', occasionMeta, null);
 
-      // Non-contiguous members still belong to one labelled occasion block.
       reset(4, 0);
       onOccasions([
         { i: 0, t: '20240101-000000', o: 'a', l: 'Alpha' },
@@ -2715,8 +2372,6 @@
       check('the first occasion block has both members', grouped.blocks[0].count, 2);
       check('the second occasion block has both members', grouped.blocks[1].count, 2);
 
-      // Removing the only dated photo must revoke the mode, not leave an
-      // enabled sort with no chronological data.
       reset(2, 0);
       onOccasions([
         { i: 0, t: '20240101-000000' },
@@ -2731,7 +2386,6 @@
       check('removing the last dated photo resets the sort', sort, 0);
       same('the remaining photo stays in the library', order, [1]);
 
-      // An undated row selects an explicit Undated entry in Occasions mode.
       glass(400, 500);
       reset(6, 0);
       onOccasions([
@@ -2764,8 +2418,6 @@
         wallClamp(undatedStop.y - wallPad()));
       wallGlide = null;
 
-      // A year can occur in more than one row when name sorting includes
-      // folders. The highlight must follow the row, not the first year seen.
       glass(400, 500);
       reset(6, 0);
       var repeatedNames = [
@@ -2798,10 +2450,6 @@
       glass(1024, 768);
       reset(6, 0);
     })();
-
-    // ---------------------------------------------------------
-    // The report
-    // ---------------------------------------------------------
 
     var box = document.getElementById('summary');
     box.textContent = fail === 0

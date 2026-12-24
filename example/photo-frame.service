@@ -1,13 +1,9 @@
-# Example systemd *user* unit for photo-frame.
-#
+# Example systemd user unit. Adjust the checkout paths, then:
 #   cargo build --release
-#   mkdir -p ~/.config/systemd/user
 #   cp example/photo-frame.service ~/.config/systemd/user/
 #   systemctl --user daemon-reload
 #   systemctl --user enable --now photo-frame
-#   loginctl enable-linger "$USER"    # so it starts at boot, no login needed
-#
-# Change the two paths if the checkout is not at ~/photo-frame.
+#   loginctl enable-linger "$USER"
 
 [Unit]
 Description=photo-frame slideshow server
@@ -15,33 +11,12 @@ After=network.target
 
 [Service]
 Type=simple
-# The page files are served out of client/ relative to the working
-# directory, so this has to be the checkout root.
+# Static files are read relative to the checkout root.
 WorkingDirectory=%h/photo-frame
-# The argument is host:port; 0.0.0.0 so the display can reach it.
 ExecStart=%h/photo-frame/target/release/photo-frame 0.0.0.0:8124
-# Any setting from the README can go here. PHOTO_LIBRARY defaults to
-# "library" inside the working directory, so an unconfigured frame
-# looks for library/final, hides into library/exclude, and takes
-# small copies for the wall's tiles from library/thumbs.
-#
-# One line is the whole layout, because final/, exclude/ and thumbs/
-# are siblings and the frame derives them:
-#
-#   Environment=PHOTO_LIBRARY=/mnt/photos
-#
-# A photo-collect library is exactly that shape, so this is all it
-# needs: the keepers are read from final/, a hide lands in the exclude/
-# folder photo-collect reconciles, and the wall fills its tiles from
-# thumbs/ — a kilobyte per tile instead of a megabyte. The frame writes
-# thumbs/ itself when nothing else has, so the tiles fill either way.
-# Hiding is a rename, and siblings are one filesystem unless exclude/ is
-# itself mounted over, which is the only way a hide can fail now.
-#
-# The old PHOTO_ROOT, PHOTO_EXCLUDE, PHOTO_THUMBS and PHOTO_HIDDEN
-# lines are retired, and a frame started with one of them refuses to
-# start, naming the variable and its value. Deleting the line is the
-# whole fix; there is no warning to miss in the journal.
+# One library path derives final/, exclude/, and thumbs/.
+# Environment=PHOTO_LIBRARY=/mnt/photos
+# Retired folder variables stop startup; delete them rather than ignoring them.
 #Environment=PHOTO_INTERVAL=10
 #Environment=PHOTO_PAUSE=120
 #Environment=PHOTO_SEED=0

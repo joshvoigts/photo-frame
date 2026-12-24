@@ -8,18 +8,10 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black">
   <meta name="theme-color" content="#000000">
   <title>Photo Frame</title>
-  <!-- The icon is drawn by the server, not stored: see src/icon.rs.
-       Without one, iOS screenshots the page for the home screen tile
-       and letterboxes a landscape capture into a square, which is the
-       white band under a small photo. -->
+  <!-- Server-drawn icon. -->
   <link rel="icon" type="image/png" sizes="180x180" href="/icon.png">
   <link rel="apple-touch-icon" href="/icon.png">
-  <!-- The stylesheet is inline rather than a file of its own, and that
-       is not tidiness. A `<link rel="stylesheet">` in the head blocks
-       the first paint until it arrives, so a separate file puts a whole
-       extra round trip between tapping the icon and the glass going
-       black — and both files are served `no-store`, so that trip is on
-       every launch. The page is one screen and the CSS fits beside it. -->
+  <!-- Inline CSS avoids another request before first paint. -->
   <style>
     html,
     body {
@@ -29,13 +21,8 @@
       height: 100%;
       overflow: hidden;
       background: #000000;
-      /* Dark scrollbars and form controls, so nothing the browser draws
-         for itself arrives white on a black glass. */
       color-scheme: dark;
-      /* The canvas owns every gesture: no scrolling, no pinch zoom, no
-         long-press menu, no rubber-band bounce. Safari only honours this
-         from iOS 13, so older iPads get the same effect from the
-         preventDefault in viewer.js. */
+      /* viewer.js handles gestures on older browsers too. */
       touch-action: none;
       overscroll-behavior: none;
       -webkit-user-select: none;
@@ -51,10 +38,7 @@
       background: #000000;
     }
 
-    /* The tile view's controls live in HTML rather than in the baked canvas.
-       The canvas reserves the same strip at the bottom; keeping the controls
-       out of that bitmap lets the search field and the native select remain
-       usable without rebaking a wall on every keystroke. */
+    /* Native controls stay usable without rebaking the canvas. */
     #wall-controls {
       position: fixed;
       left: 0;
@@ -108,10 +92,7 @@
       padding: 0 4px;
     }
 
-    /* Editing controls are hidden until a tap on the photo. They are small
-       and translucent, but only exist while that temporary editing overlay
-       is up; the usual frame is just the photograph. The confirmation dialog
-       on hide is the guard against a stray press. */
+    /* Temporary editing overlay. */
     #hide,
     #rotate {
       position: fixed;
@@ -155,14 +136,7 @@
       opacity: 1;
     }
 
-    /* The info plate, shown with a swipe up or the I key. HTML rather
-       than canvas so its text can be selected and copied off the wall.
-       A photo with a full EXIF block is twenty-odd lines, so the plate
-       is capped at most of the glass and scrolls past that rather than
-       covering the photo. It scrolls with a wheel or a trackpad; a
-       touch on the plate is not a gesture the canvas claims, but
-       `touch-action: none` on the body is what stops the page bouncing,
-       so on iOS 13 and later a finger cannot scroll it either. */
+    /* Selectable, scrollable photo details. */
     #info {
       position: fixed;
       left: 8px;
@@ -181,8 +155,7 @@
       user-select: text;
     }
 
-    /* The failure report from the page itself: on the glass, over the
-       photo, so a broken client is readable without a console. */
+    /* Show client errors on the glass. */
     #error {
       position: fixed;
       top: 0;
@@ -219,10 +192,7 @@
   <div id="info" hidden></div>
   <pre id="error" hidden></pre>
   <script>
-  // A photo frame that breaks should say so on the glass. Anything wrong
-  // in viewer.js — a syntax error the browser cannot parse above all —
-  // otherwise leaves a black screen that looks like a dead server. ES5,
-  // because this has to run on the oldest browser in the house.
+  // Show script errors on the glass.
   (function () {
     function report(text) {
       var box = document.getElementById('error');
@@ -235,9 +205,7 @@
     };
   })();
   </script>
-  <!-- `defer` so neither file holds up the first paint: the glass goes
-       black as soon as the HTML lands, and the two arrive in parallel
-       rather than one after the other. Order between them is kept. -->
+  <!-- Load scripts in order without blocking first paint. -->
   <script defer src="exif.js"></script>
   <script defer src="viewer.js"></script>
 </body>

@@ -1,10 +1,8 @@
-# Dependency policy for photo-frame. The remote ci sequence runs cargo-deny
-# with --workspace --locked so the lockfile and this policy are checked together.
+# CI checks this policy and the lockfile together.
 
 [advisories]
 yanked = "deny"
-# Do not add an ignore without recording why the advisory does not affect
-# this tree and which dependency release removes it.
+# Record why an advisory is inapplicable and the release that fixes it.
 ignore = []
 
 [licenses]
@@ -17,14 +15,13 @@ allow = [
   "Unicode-3.0",
   "Zlib",
 ]
-# photo-frame is unpublished and declares no license. Do not invent a license
-# just to make this check pass.
+# The package is unpublished and has no declared license.
 private = { ignore = true }
 unused-allowed-license = "allow"
 confidence-threshold = 0.8
 
 [bans]
-# Transitive duplicates are allowed; review cargo tree -d before adding one.
+# Review `cargo tree -d` before allowing another duplicate version.
 multiple-versions = "allow"
 
 [sources]

@@ -26,28 +26,11 @@
   <h1>exif.js self-test</h1>
   <p id="summary">running…</p>
   <pre id="log"></pre>
-  <p class="note">
-    Every fixture below is a JPEG assembled byte by byte, and the interesting part
-    of that is the layout: <code>IFD0</code>, an Exif sub-IFD reached through
-    <code>0x8769</code>, and a <code>UserComment</code> that carries Exif's eight
-    byte charset prefix before its <code>key=value</code> lines. That is what
-    <code>photo-collect</code> stamps, so the fixtures have to be that rather than
-    a description of it.
-  </p>
+  <p class="note">Byte-assembled JPEG and EXIF fixtures.</p>
 
   <script src="exif.js"></script>
   <script>
-  // A test page rather than a test runner, and there is no package.json here to
-  // blame for it. exif.js runs in exactly one place — the browser on the glass —
-  // and the browser that matters is an iPad 2 on iOS 9.3, which has no module
-  // loader, no npm, and no TextDecoder. Assertions that pass in a 2026 desktop
-  // browser would prove nothing about the one thing this file gets wrong in
-  // practice, which is how an old WebKit reads a charset it was not told about.
-  //
-  // So: run this on the display. Open http://<host>:8124/selftest.html there as
-  // well as on a laptop, since the two most likely failures are UTF-8 decoding
-  // and walking a multi-kilobyte EXIF value, and both are invisible from a
-  // modern browser.
+  // Run on test devices as well as in Node.
   (function () {
     'use strict';
 
@@ -56,10 +39,6 @@
     var lines = [];
     var logBox = document.getElementById('log');
 
-    // Written as it goes rather than once at the end, so a page that throws
-    // part-way down still shows how far it got — on the display, and under
-    // `pnpm test`, where the alternative is an empty report and no clue which
-    // check did the throwing.
     function note(line, bad) {
       lines.push('<span' + (bad ? ' class="fail-line"' : '') + '>' + line + '</span>');
       logBox.innerHTML = lines.join('\n');
@@ -77,13 +56,7 @@
       note('  want: ' + JSON.stringify(want), true);
     }
 
-    // ---------------------------------------------------------
-    // Writing the smallest EXIF block that is really an EXIF block
-    // ---------------------------------------------------------
-
-    // Bytes per TIFF type, indexed by type number — the same table exif.js
-    // carries, repeated here on purpose. If the two ever disagree, a test fails
-    // rather than a fixture quietly agreeing with a buggy reader.
+    // Keep this table independent of exif.js.
     var SIZE = [0, 1, 1, 2, 4, 8, 1, 1, 2, 4, 8, 4, 8];
 
     function u16(v) { return [(v >> 8) & 0xff, v & 0xff]; }
@@ -100,8 +73,6 @@
       return { tag: tag, type: type, bytes: bytes };
     }
 
-    // ASCII with the trailing NUL Exif asks for, which is what photo-collect
-    // writes — `charCodeAt & 0xff` is the point in the Latin-1 fixture below.
     function text(str) {
       var b = [];
       for (var i = 0; i < str.length; i++) b.push(str.charCodeAt(i) & 0xff);
@@ -109,7 +80,6 @@
       return b;
     }
 
-    // Real UTF-8, for the tags photo-collect fills from a generated caption.
     function utf8raw(str) {
       var b = [];
       for (var i = 0; i < str.length; i++) {
@@ -138,20 +108,14 @@
       return b;
     }
 
-    // A tag's value: UTF-8, NUL terminated, as `ImageDescription` carries it.
     function utf8(str) {
       return utf8raw(str).concat([0]);
     }
 
-    // A packet's payload: `key=value` lines and a trailing newline, with no NUL
-    // anywhere. photo-collect writes the charset prefix and then the text, and a
-    // NUL in the middle is where another reader would stop reading.
     function utf8Rows(rows) {
       return utf8raw(rows.join('\n') + '\n');
     }
 
-    // UTF-16 little endian with no terminator: photo-collect's `UNICODE\0`
-    // payload is the charset prefix and then the units, nothing else.
     function utf16(str) {
       var b = [];
       for (var i = 0; i < str.length; i++) {
@@ -171,12 +135,7 @@
       return UNICODE_PREFIX.concat(utf16(rows.join('\n') + '\n'));
     }
 
-    // A legacy `ExifVersion`, parked under 0x8825 — the tag every other tool
-    // calls GPSInfo. photo-collect writes `0x9000` now, but every keeper stamped
-    // before that fix still carries this, so this is the file that is actually on
-    // the drive today. It stays in the fixtures on purpose: with only a correct
-    // 0x9000 here, the assertion that no bogus GPS pointer becomes a `Position`
-    // line would pass without anything being tested.
+    // Legacy tag layout used by existing keepers.
     function exifVersion() { return entry(0x8825, 7, [0x30, 0x32, 0x33, 0x32]); }
 
     function tiff(ifd0In, exifIn) {
@@ -190,10 +149,6 @@
       var exifAt = ifd0At + 2 + 12 * ifd0.length + 4;
       var dataAt = exifAt + (hasExif ? 2 + 12 * exif.length + 4 : 0);
 
-      // Every value too long for its own entry gets a spot in the data area
-      // first, because an entry carries the offset its value will end up at. The
-      // sub-IFD pointer is four bytes, so filling it in afterwards cannot move
-      // anything — which is the only reason the layout can be computed once.
       var data = [];
       function plan(list) {
         var offs = [];
@@ -234,10 +189,6 @@
       return out.concat(u32(0));
     }
 
-    // SOI, the EXIF APP1, a stand-in scan, EOI. exif.js only walks as far as the
-    // segment it is after, so the body is decoration — but a marker chain that
-    // stops making sense is exactly what the reader is defensive about, so the
-    // fixtures keep one anyway.
     function jpeg(tiffBytes) {
       var payload = [0x45, 0x78, 0x69, 0x66, 0x00, 0x00].concat(tiffBytes);
       var size = payload.length + 2;
@@ -259,10 +210,6 @@
       }
       return out.join('\n');
     }
-
-    // ---------------------------------------------------------
-    // The camera case, which must not move
-    // ---------------------------------------------------------
 
     check(
       'a camera EXIF block still reads, in the same order',
@@ -295,9 +242,6 @@
       ].join('\n')
     );
 
-    // A photo with no EXIF at all, and a file whose APP1 lies about its own
-    // length: the plate loses its lines and the glass keeps its photo, which is
-    // the whole reason readExif swallows everything.
     check(
       'no EXIF is no lines',
       show(readExif([0xff, 0xd8, 0xff, 0xda, 0x00, 0x02, 0xff, 0xd9])),
@@ -310,44 +254,24 @@
       ''
     );
 
-    // An APP1 that names itself EXIF and then is not a TIFF header at all: the
-    // magic number is the one thing that says what follows can be walked.
     check(
       'an APP1 that is not a TIFF is no lines',
       show(readExif(jpeg([0x4d, 0x4d, 0x00, 0x01].concat(tiff([], []))))),
       ''
     );
 
-    // ---------------------------------------------------------
-    // Charsets
-    // ---------------------------------------------------------
-
-    // The bug these two exist for. Reading a text tag one byte per character is
-    // a Latin-1 decode, so a caption with an accent reached the plate as
-    // `cafÃ©` — and a generated caption has an accent, an em dash, or a curly
-    // quote in it about as often as it has neither.
     check(
       'a UTF-8 description is not read as Latin-1',
       plate([entry(0x010e, 2, utf8('Les enfants jouent — café au soleil.'))], []),
       'Description: Les enfants jouent — café au soleil.'
     );
 
-    // The other half: a firmware that really did write Latin-1. UTF-8 has to
-    // *refuse* it rather than repair it, because the fallback is what saves it.
     check(
       'a Latin-1 description falls back instead of failing',
       plate([entry(0x010e, 2, text('Grüße aus München'))], []),
       'Description: Grüße aus München'
     );
 
-    // ---------------------------------------------------------
-    // photo-collect's packet
-    // ---------------------------------------------------------
-
-    // A stamped keeper, minimal on the camera side so the whole plate can be
-    // written out. Note what is *not* in it: the source's sha, its perceptual
-    // hash, its size and its mtime, all of which are in the packet and none of
-    // which belongs on a wall.
     var keeper = [
       'pc=1',
       'fmt=heic',
@@ -407,9 +331,6 @@
       true
     );
 
-    // photo-collect writes `UNICODE\0` and UTF-16LE the moment a caption has one
-    // non-ASCII character in it, so half of every captioned library arrives this
-    // way and none of it is ASCII on the way in.
     check(
       'a UNICODE packet decodes from UTF-16LE',
       plate(
@@ -433,10 +354,6 @@
       ].join('\n')
     );
 
-    // ---------------------------------------------------------
-    // What the packet must not be guessed at
-    // ---------------------------------------------------------
-
     var pc2 = keeper.slice(0);
     pc2[0] = 'pc=2';
     check(
@@ -454,9 +371,6 @@
       ''
     );
 
-    // Somebody's comment, in the same tag and the same charset as a packet. It
-    // has no `pc=`, and reading it as one would print a sentence about the photo
-    // under a label this file invented.
     check(
       'a foreign UserComment is not a packet',
       plate(
@@ -475,12 +389,6 @@
       'Description: Two kids dig a sandcastle.'
     );
 
-    // The 4 KB ceiling this file used to put on every value. A packet with a
-    // source path and the sixteen probabilities is a couple of hundred bytes, but
-    // every `dup` line the burst added lands in the same segment, and a photo
-    // that absorbed a holiday's worth of near-duplicates runs past it. The old
-    // cap did not fail: it returned nothing, so the plate simply showed a
-    // captioned photo as though it had never been captioned.
     var burst = ['pc=1', 'alt=The whole family in one doorway.', 'ans={"portrait":0.94}'];
     for (var i = 0; i < 240; i++) {
       burst.push('dup=0123456789abcdef0123456789abcdef IMG_' + (1000 + i) + '.HEIC');
@@ -494,10 +402,6 @@
       ].join('\n')
     );
 
-    // ---------------------------------------------------------
-    // Categories
-    // ---------------------------------------------------------
-
     function categoriesOf(ans) {
       return plate([], [
         exifVersion(),
@@ -505,10 +409,6 @@
       ]);
     }
 
-    // `blur` and `sensitive` say why a photo is weak, not what it is of, and
-    // photo-collect never lists them either. A high number on either is also the
-    // commonest value in a library, so listing them would put two words on the
-    // plate of every photo that was kept despite them.
     check(
       'conditions are never categories',
       categoriesOf('{"blur":0.99,"sensitive":0.98,"portrait":0.52}'),
@@ -527,17 +427,12 @@
       'Categories: food'
     );
 
-    // A `null` is a question the model failed to answer. It is not a zero, and
-    // reading it as one is how a photo ends up confidently labelled.
     check(
       'an unanswered question is not a category',
       categoriesOf('{"portrait":null,"child":0.7}'),
       'Categories: child'
     );
 
-    // The question set changes between releases, so nothing is looked up in a
-    // table of names here: a question added next month shows up without this
-    // file changing, and a retired one shows as itself until it ages out.
     check(
       'a question id this file has never seen still shows',
       categoriesOf('{"wedding":0.8,"portrait":0.6}'),
@@ -553,9 +448,6 @@
       'Caption: A caption.'
     );
 
-    // A caption in the packet that is not the one in `ImageDescription` means a
-    // file whose two descriptions disagree — normally a hand edited one and left
-    // the other behind. Showing both is the point.
     check(
       'a packet caption and a different ImageDescription are both shown',
       plate([entry(0x010e, 2, text('Someone edited this description.'))], [
@@ -576,10 +468,6 @@
       ]),
       ['Description: The only description.', 'Source: jpeg'].join('\n')
     );
-
-    // ---------------------------------------------------------
-    // Report
-    // ---------------------------------------------------------
 
     document.getElementById('log').innerHTML = lines.join('\n');
     var summary = document.getElementById('summary');

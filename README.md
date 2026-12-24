@@ -36,10 +36,11 @@ Settings are read at startup.
 | --- | --- | --- |
 | `PHOTO_ADDR` | `127.0.0.1:8124` | Address to listen on. |
 | `PHOTO_LIBRARY` | `library` | Parent directory containing `final/`, `exclude/`, and `thumbs/`. |
-| `PHOTO_INTERVAL` | `10` | Seconds each photo stays up. |
+| `PHOTO_INTERVAL` | `10` | Seconds each photo stays up; values below 1 are clamped to 1. |
 | `PHOTO_PAUSE` | `120` | Seconds the slideshow pauses after a manual swipe. |
 | `PHOTO_SEED` | Random each run | Salt for the default display order; set it to reproduce an order. |
 | `PHOTO_COLLECT_DB` | Unset | Optional photo-collect SQLite manifest, opened read-only for captions and occasion metadata. |
+| `PHOTO_DEBUG` | Unset | Print frequent diagnostic messages when set to a non-empty value other than `0`. |
 
 The retired variables `PHOTO_ROOT`, `PHOTO_EXCLUDE`, `PHOTO_THUMBS`, and `PHOTO_HIDDEN` cause startup to fail rather than being silently ignored.
 
@@ -69,6 +70,10 @@ For caption search and occasion sorting, set `PHOTO_COLLECT_DB` to photo-collect
 ## Service
 
 `example/photo-frame.service` is an example systemd user unit. Edit its checkout and library paths before installing it. The unit uses the checkout root as its working directory because the server reads `client/` relative to that directory.
+
+## Design notes
+
+[Architecture](docs/architecture.md) covers server state, library edits, thumbnails, and metadata. [The wire protocol](docs/protocol.md) describes ids, messages, and photo frames. [The browser client](docs/client.md) covers compatibility, display-owned state, rendering, and EXIF handling.
 
 ## Tests
 
