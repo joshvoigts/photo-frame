@@ -58,7 +58,7 @@
       <option id="occasion-sort" value="occasions" disabled>Occasions</option>
     </select>
   </div>
-  <button id="rotate" type="button">&#8635;</button>
+  <button id="rotate" type="button">&#8634;</button>
   <button id="hide" type="button">&times;</button>
   <div id="info" hidden></div>
 
@@ -808,6 +808,24 @@
     wallGlide = null;
     zoom = 0;
     onKeyDown({ key: 'ArrowDown' });
+    check('and not while the glass is showing a photo', wallGlide, null);
+
+    reset(200, 0);
+    zoom = 1;
+    var spacePrevented = false;
+    onKeyDown({
+      key: ' ',
+      preventDefault: function () { spacePrevented = true; }
+    });
+    check('Space moves the wall by a page', wallGlide.to, wallBox());
+    check('Space prevents the browser default', spacePrevented, true);
+    wallScroll = wallMax() - wallBox() / 2;
+    wallGlide = null;
+    onKeyDown({ key: 'Spacebar', preventDefault: function () {} });
+    check('Space stops at the end of the wall', wallGlide.to, wallMax());
+    wallGlide = null;
+    zoom = 0;
+    onKeyDown({ key: ' ', preventDefault: function () {} });
     check('and not while the glass is showing a photo', wallGlide, null);
 
     reset(200, 0);

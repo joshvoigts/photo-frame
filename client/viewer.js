@@ -3690,6 +3690,12 @@ function onKeyDown(event) {
     if (browsing()) nudgeWall(-wallStep());
   } else if (event.key === 'ArrowDown') {
     if (browsing()) nudgeWall(wallStep());
+  } else if (event.key === ' ' || event.key === 'Spacebar' ||
+      event.code === 'Space') {
+    if (browsing()) {
+      if (event.preventDefault) event.preventDefault();
+      nudgeWall(wallBox());
+    }
   } else if (event.key === 'ArrowRight') page(1);
   else if (event.key === 'ArrowLeft') page(-1);
   else if (event.key === 'r' || event.key === 'R') {

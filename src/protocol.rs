@@ -140,7 +140,7 @@ pub enum ClientMsg {
   /// decides which file that is.
   #[serde(rename = "hide")]
   Hide { id: u32 },
-  /// Rotate the displayed photo 90 degrees clockwise by composing a new
+  /// Rotate the displayed photo 90 degrees counterclockwise by composing a new
   /// EXIF orientation. Pixels are not decoded or re-encoded.
   #[serde(rename = "rotate")]
   Rotate { id: u32 },

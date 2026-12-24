@@ -788,11 +788,11 @@ mod tests {
         crate::exif_write::rotate_file(&rotating_path)
       })
       .unwrap();
-    assert_eq!(edited.orientation, 6);
+    assert_eq!(edited.orientation, 8);
     edited.thumbnail.unwrap();
     assert_eq!(
       exif::orientation(&fs::read(&keeper_path).unwrap()),
-      6
+      8
     );
     assert_eq!(decode_size(&canonical), (213, 640));
     assert!(!alternate.exists());
@@ -830,9 +830,9 @@ mod tests {
       crate::exif_write::rotate_file(&rotating_path)
     })
     .unwrap();
-    assert_eq!(edited.orientation, 6);
+    assert_eq!(edited.orientation, 8);
     edited.thumbnail.unwrap();
-    // 1200x400 turned clockwise is 400x1200, then fitted to 213x640.
+    // 1200x400 turned counterclockwise is 400x1200, then fitted to 213x640.
     assert_eq!(decode_size(&thumb), (213, 640));
     fs::remove_dir_all(&dir).ok();
   }

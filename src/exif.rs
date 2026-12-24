@@ -27,7 +27,7 @@
 //!
 //! ## Persistent rotation
 //!
-//! `exif_write.rs` composes a requested clockwise turn with the tag already in
+//! `exif_write.rs` composes a requested counterclockwise turn with the tag already in
 //! the keeper and updates that tag without decoding or re-encoding pixels.
 //! Existing entries are normalized without moving their values; an existing
 //! block without the tag gets a new IFD0 containing it while existing TIFF

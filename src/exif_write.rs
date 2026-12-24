@@ -18,29 +18,29 @@ const ORIENTATION: u16 = 0x0112;
 const EXIF_HEADER: &[u8] = b"Exif\0\0";
 const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 
-/// Compose a clockwise quarter-turn with the orientation already in a file.
+/// Compose a counterclockwise quarter-turn with the orientation already in a file.
 ///
-/// EXIF orientations are transforms, not a clockwise angle. Composing the
-/// transforms gives this permutation; applying it four times is the identity.
-pub fn rotate_clockwise(orientation: u16) -> u16 {
+/// EXIF orientations are transforms, not angles. Composing the transforms gives
+/// this permutation; applying it four times is the identity.
+pub fn rotate_counterclockwise(orientation: u16) -> u16 {
   match orientation {
-    1 => 6,
-    2 => 7,
-    3 => 8,
-    4 => 5,
-    5 => 2,
-    6 => 3,
-    7 => 4,
-    8 => 1,
+    1 => 8,
+    2 => 5,
+    3 => 6,
+    4 => 7,
+    5 => 4,
+    6 => 1,
+    7 => 2,
+    8 => 3,
     // The reader has already mapped an absent or invalid value to 1.
-    _ => 6,
+    _ => 8,
   }
 }
 
 /// Return updated bytes and the orientation they now carry.
 pub fn rotate_bytes(bytes: &[u8]) -> Result<(Vec<u8>, u16), String> {
   let old = exif::orientation(bytes);
-  let new = rotate_clockwise(old);
+  let new = rotate_counterclockwise(old);
   let updated = write_orientation(bytes, new)?;
   Ok((updated, new))
 }
@@ -608,16 +608,16 @@ mod tests {
   }
 
   #[test]
-  fn clockwise_composition_is_a_four_step_cycle() {
-    let expected = [6, 7, 8, 5, 2, 3, 4, 1];
+  fn counterclockwise_composition_is_a_four_step_cycle() {
+    let expected = [8, 5, 6, 7, 4, 1, 2, 3];
     for orientation in 1..=8u16 {
       assert_eq!(
-        rotate_clockwise(orientation),
+        rotate_counterclockwise(orientation),
         expected[orientation as usize - 1]
       );
       let mut value = orientation;
       for _ in 0..4 {
-        value = rotate_clockwise(value);
+        value = rotate_counterclockwise(value);
       }
       assert_eq!(value, orientation);
     }
@@ -631,8 +631,9 @@ mod tests {
       *pixel = Rgba([value, 255 - value, value / 2, 255]);
     }
     for old in 1..=8u16 {
-      let expected = thumb::turn(thumb::turn(raw.clone(), old), 6);
-      let actual = thumb::turn(raw.clone(), rotate_clockwise(old));
+      let expected = thumb::turn(thumb::turn(raw.clone(), old), 8);
+      let actual =
+        thumb::turn(raw.clone(), rotate_counterclockwise(old));
       assert_eq!(
         actual.dimensions(),
         expected.dimensions(),
@@ -651,8 +652,8 @@ mod tests {
     let original = jpeg(Some(&minimal_tiff(1)));
     let pixel_tail = &original[original.len() - 6..];
     let (updated, orientation) = rotate_bytes(&original).unwrap();
-    assert_eq!(orientation, 6);
-    assert_eq!(exif::orientation(&updated), 6);
+    assert_eq!(orientation, 8);
+    assert_eq!(exif::orientation(&updated), 8);
     assert_eq!(&updated[updated.len() - 6..], pixel_tail);
     assert_eq!(updated.len(), original.len());
   }
@@ -661,8 +662,8 @@ mod tests {
   fn big_endian_tags_are_updated_and_neutralized() {
     let original = jpeg(Some(&big_tiff(6)));
     let (updated, orientation) = rotate_bytes(&original).unwrap();
-    assert_eq!(orientation, 3);
-    assert_eq!(exif::orientation(&updated), 3);
+    assert_eq!(orientation, 1);
+    assert_eq!(exif::orientation(&updated), 1);
     let mut wire = updated;
     neutralize(&mut wire).unwrap();
     assert_eq!(exif::orientation(&wire), 1);
@@ -672,8 +673,8 @@ mod tests {
   fn jpeg_without_exif_gets_a_minimal_block() {
     let original = jpeg(None);
     let (updated, orientation) = rotate_bytes(&original).unwrap();
-    assert_eq!(orientation, 6);
-    assert_eq!(exif::orientation(&updated), 6);
+    assert_eq!(orientation, 8);
+    assert_eq!(exif::orientation(&updated), 8);
     assert!(updated.ends_with(&original[original.len() - 6..]));
   }
 
@@ -681,8 +682,8 @@ mod tests {
   fn png_tag_and_crc_are_updated() {
     let original = png(Some(&minimal_tiff(8)));
     let (updated, orientation) = rotate_bytes(&original).unwrap();
-    assert_eq!(orientation, 1);
-    assert_eq!(exif::orientation(&updated), 1);
+    assert_eq!(orientation, 3);
+    assert_eq!(exif::orientation(&updated), 3);
     assert!(updated.ends_with(&original[original.len() - 16..]));
   }
 
@@ -690,8 +691,8 @@ mod tests {
   fn png_without_exif_gets_a_chunk() {
     let original = png(None);
     let (updated, orientation) = rotate_bytes(&original).unwrap();
-    assert_eq!(orientation, 6);
-    assert_eq!(exif::orientation(&updated), 6);
+    assert_eq!(orientation, 8);
+    assert_eq!(exif::orientation(&updated), 8);
     assert!(updated.ends_with(&original[original.len() - 16..]));
   }
 
@@ -701,8 +702,8 @@ mod tests {
       let empty = empty_tiff(big);
       let original = jpeg(Some(&empty));
       let (updated, orientation) = rotate_bytes(&original).unwrap();
-      assert_eq!(orientation, 6);
-      assert_eq!(exif::orientation(&updated), 6);
+      assert_eq!(orientation, 8);
+      assert_eq!(exif::orientation(&updated), 8);
       assert!(updated.ends_with(&original[original.len() - 6..]));
       // Once inserted, later turns update that entry instead of adding IFDs.
       let (again, orientation) = rotate_bytes(&updated).unwrap();
@@ -714,8 +715,8 @@ mod tests {
 
       let original = png(Some(&empty));
       let (updated, orientation) = rotate_bytes(&original).unwrap();
-      assert_eq!(orientation, 6);
-      assert_eq!(exif::orientation(&updated), 6);
+      assert_eq!(orientation, 8);
+      assert_eq!(exif::orientation(&updated), 8);
       assert!(updated.ends_with(&original[original.len() - 6..]));
       let mut wire = updated;
       neutralize(&mut wire).unwrap();
@@ -779,7 +780,7 @@ mod tests {
     let original = jpeg(Some(&minimal_tiff(1)));
     let pixel_tail = original[original.len() - 6..].to_vec();
     fs::write(&path, &original).unwrap();
-    for expected in [6, 3, 8, 1] {
+    for expected in [8, 3, 6, 1] {
       assert_eq!(rotate_file(&path).unwrap(), expected);
       let bytes = fs::read(&path).unwrap();
       assert_eq!(exif::orientation(&bytes), expected);

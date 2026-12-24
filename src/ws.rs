@@ -601,7 +601,7 @@ async fn client_loop(
   future::select(inbound, outbound).await;
 }
 
-/// Persist one clockwise EXIF rotation and refresh every display.
+/// Persist one counterclockwise EXIF rotation and refresh every display.
 ///
 /// This runs in its own task, not in the requesting socket's read loop. The
 /// edit lock covers the whole operation, including thumbnail generation, so
