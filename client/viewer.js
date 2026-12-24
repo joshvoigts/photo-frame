@@ -1976,10 +1976,14 @@ function filenameYear(name) {
   return match ? match[1] : null;
 }
 
+// Occasions have a real "no capture date" state. Filename sorts leave
+// unrecognized names out of the rail instead of calling them undated.
+var UNDATED = 'Undated';
+
 function yearOf(id) {
-  if (sort === 3) {
+  if (occasionMode()) {
     var date = occasionDate(id);
-    return date && date.length >= 4 ? date.slice(0, 4) : null;
+    return date && date.length >= 4 ? date.slice(0, 4) : UNDATED;
   }
   // The existing oldest/newest orders are filename orders. Their year rail
   // follows that same ordering; it does not silently re-sort by EXIF.
@@ -2043,9 +2047,9 @@ function yearStops() {
   return stops;
 }
 
-// Stops are jump targets: the first row for each year. The highlight is a
-// separate question, answered from the photo in the row at the scroll position.
-// This matters when a name-sorted tree repeats a year or has undated photos.
+// Stops are jump targets: the first row for each year, plus Undated in
+// occasion mode. The highlight is answered from the photo in the row at the
+// scroll position. This matters when a name-sorted tree repeats a year.
 function yearAtScroll() {
   var probe = scrollNow() + wallTile() * 0.5;
   var row;

@@ -2429,12 +2429,13 @@
       check('removing the last dated photo resets the sort', sort, 0);
       same('the remaining photo stays in the library', order, [1]);
 
-      // An undated row has no year to highlight, even when earlier rows do.
+      // An undated row selects an explicit Undated entry in Occasions mode.
       glass(400, 500);
       reset(6, 0);
       onOccasions([
         { i: 0, t: '20240101-000000' },
-        { i: 1 }, { i: 2 }, { i: 3 }, { i: 4 }, { i: 5 }
+        { i: 1, t: '20240101-010000' },
+        { i: 2 }, { i: 3 }, { i: 4 }, { i: 5 }
       ]);
       sort = 3;
       applySort(0);
@@ -2446,9 +2447,20 @@
       var undatedProbe = wallPad() + wallStep();
       wallScroll = undatedProbe - wallTile() * 0.5;
       yearCache = null;
-      same('an undated row has no year', yearAtScroll(), null);
+      same('an undated row selects Undated', yearAtScroll(), 'Undated');
       var undatedItems = yearNavItems();
-      check('an undated row clears the current year', undatedItems[0].current, false);
+      var undatedItem = undatedItems[undatedItems.length - 1];
+      check('the undated entry is present', undatedItem.year, 'Undated');
+      check('the undated entry is current', undatedItem.current, true);
+      check('the dated entry is not current', undatedItems[0].current, false);
+      check('the undated entry is clickable',
+        yearAt(undatedItem.x + 2, undatedItem.y + 2), 'Undated');
+      var undatedStop = yearStops()[yearStops().length - 1];
+      jumpToYear('Undated');
+      check('the undated entry jumps to its first row',
+        wallGlide ? wallGlide.to : wallScroll,
+        wallClamp(undatedStop.y - wallPad()));
+      wallGlide = null;
 
       // A year can occur in more than one row when name sorting includes
       // folders. The highlight must follow the row, not the first year seen.
