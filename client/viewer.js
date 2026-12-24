@@ -5,8 +5,9 @@
 //
 // The server is a catalog and owns persistent EXIF edits: it hands over an
 // orientation-neutral copy of whichever photo a display asks for, with the
-// real orientation in the frame header, and answers tile-view searches. This
-// page keeps its own clock, its own place in the library, its own order for
+// real orientation in the frame header, answers tile-view searches, and sends
+// occasion metadata. This page keeps its own clock, its own place in the
+// library, its own order for
 // it and its own cache, so a display that is swiping quickly is never waiting
 // behind another display's render, one display moving on never drags the
 // others with it, and a wall rearranged on a phone leaves the photo in the
@@ -226,6 +227,7 @@ var editUntil = 0;
 var infoBox = document.querySelector('#info');
 var searchBox = document.querySelector('#search');
 var sortBox = document.querySelector('#sort-select');
+var occasionOption = document.querySelector('#occasion-sort');
 var wallControls = document.querySelector('#wall-controls');
 // The tile view can filter the sorted library without changing the order used
 // by the slideshow. `null` means that no search response has arrived yet; an
@@ -255,6 +257,15 @@ var place = {};
 // Which of `SORTS` is in force. Not sent anywhere: the order is this
 // display's business.
 var sort = 0;
+// id -> {taken, occasion, label} from the server's read-only occasion
+// snapshot. `null` means unavailable or not yet received. A non-null map is
+// kept only while at least one photo has a usable capture date. Keeping one
+// map avoids separate date and label trackers.
+var occasionMeta = null;
+// Derived wall and year layouts are cached only against the state that
+// produced them. Scrolling does not invalidate either cache.
+var occasionLayout = null;
+var yearCache = null;
 // id -> bitmap scaled for this glass. Keyed by id and not by position, so a
 // sort, a hide, or a display next door choosing a different order cannot
 // make a held bitmap name the wrong picture.
@@ -349,6 +360,9 @@ var tap = null;
 // When a hand last touched the wall, 0 while it is not on screen. The
 // idle hold counts from here.
 var touchedAt = 0;
+// The last mouse position is enough to derive both the pointer cursor and
+// the year-rail hover effect. Null means the pointer is not over the glass.
+var mouse = null;
 var socket = null;
 var hideButton = document.querySelector('#hide');
 var rotateButton = document.querySelector('#rotate');
@@ -362,13 +376,109 @@ var rotateButton = document.querySelector('#rotate');
 // list cannot move the photo hanging in the hallway.
 // ---------------------------------------------------------------
 
-// The orders the wall offers. `shuffle` is the order the server sent. The
-// other two sort by name, which is a capture timestamp for a `photo-collect`
-// library — its `final/` is named for when the photo was taken, and the stem
-// sorts chronologically by design — and plain alphabetical for any other
-// tree. Neither is a lie, and it is the only date a frame can know without
-// opening forty thousand JPEGs to read one tag out of each.
-var SORTS = ['shuffle', 'oldest', 'newest'];
+// The orders the wall offers. `shuffle` is the order the server sent.
+// `oldest` and `newest` sort by name, which is a capture timestamp for a
+// `photo-collect` library — its `final/` is named for when the photo was
+// taken, and the stem sorts chronologically by design — and plain alphabetical
+// for any other tree. `occasions` instead uses the read-only photo-collect
+// snapshot for real capture dates and named groups; without that snapshot it
+// is unavailable rather than guessing from filenames.
+var SORTS = ['shuffle', 'oldest', 'newest', 'occasions'];
+
+function occasionMode() {
+  return sort === 3 && occasionMeta !== null;
+}
+
+var OCCASION_MONTH_DAYS = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+
+// photo-collect's normalized taken_at spelling is YYYYMMDD-HHMMSS. Keep the
+// validation here as well as on the server: a snapshot is untrusted input to
+// this page, and an invalid date must not become a sort key or a year label.
+function usableOccasionDate(value) {
+  if (typeof value !== 'string') return false;
+  var match = /^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})$/.exec(value);
+  if (!match) return false;
+  var year = Number(match[1]);
+  var month = Number(match[2]);
+  var day = Number(match[3]);
+  var hour = Number(match[4]);
+  var minute = Number(match[5]);
+  var second = Number(match[6]);
+  if (year < 1970 || year > 2200 || month < 1 || month > 12 ||
+      day < 1 || hour > 23 || minute > 59 || second > 60) return false;
+  var maxDay = OCCASION_MONTH_DAYS[month - 1];
+  if (month === 2 && year % 4 === 0 &&
+      (year % 100 !== 0 || year % 400 === 0)) maxDay = 29;
+  return day <= maxDay;
+}
+
+// This is checked when metadata changes, not on every paint. A non-null
+// occasionMeta is kept only while at least one photo has a usable date.
+function hasUsableOccasionDate(meta) {
+  if (!meta) return false;
+  for (var id in meta) {
+    if (Object.prototype.hasOwnProperty.call(meta, id) && meta[id] &&
+        usableOccasionDate(meta[id].taken)) return true;
+  }
+  return false;
+}
+
+function occasionDate(id) {
+  var meta = occasionMeta && occasionMeta[id];
+  return meta && meta.taken ? meta.taken : null;
+}
+
+// Only a named, identified group with a usable capture date gets a section.
+// In particular, an occasion_id without a label is deliberately
+// indistinguishable from no occasion in the wall layout.
+function occasionGroup(id) {
+  var meta = occasionMeta && occasionMeta[id];
+  return meta && meta.taken && meta.occasion && meta.label ? meta : null;
+}
+
+// The input is in capture order. Create a block at each named occasion's
+// first photo, and one block for each run of ungrouped photos. Flattening
+// those blocks keeps every named occasion together while preserving capture
+// order within each block and the capture order of ungrouped photos and block
+// anchors.
+function occasionBlockOrder(chronological) {
+  var blocks = [];
+  var named = {};
+  var lastBlock = null;
+  var lastWasUngrouped = false;
+  for (var i = 0; i < chronological.length; i++) {
+    var id = chronological[i];
+    var group = occasionGroup(id);
+    var block;
+    if (group) {
+      // The prefix keeps even an unusual database id away from
+      // Object.prototype's keys.
+      var key = '$' + group.occasion;
+      block = named[key];
+      if (!block) {
+        block = [];
+        named[key] = block;
+        blocks.push(block);
+      }
+      lastWasUngrouped = false;
+    } else if (lastWasUngrouped) {
+      block = lastBlock;
+    } else {
+      block = [];
+      blocks.push(block);
+      lastWasUngrouped = true;
+    }
+    lastBlock = block;
+    block.push(id);
+  }
+  var out = [];
+  for (var b = 0; b < blocks.length; b++) {
+    for (var j = 0; j < blocks[b].length; j++) {
+      out.push(blocks[b][j]);
+    }
+  }
+  return out;
+}
 
 // The words in a query, with whitespace runs collapsed just as
 // `photo-collect grep` does after the shell has parsed them. An empty query
@@ -491,7 +601,24 @@ function applySort(stayOn) {
   order = listing.map(function (entry) {
     return entry.i;
   });
-  if (sort !== 0) {
+  if (sort === 3 && occasionMeta !== null) {
+    order.sort(function (a, b) {
+      var x = occasionDate(a);
+      var y = occasionDate(b);
+      // Normalized photo-collect timestamps sort lexicographically. Photos
+      // without a usable timestamp go last rather than being assigned a
+      // made-up date; the id keeps ties stable.
+      if (x !== y) {
+        if (!x) return 1;
+        if (!y) return -1;
+        return x < y ? -1 : 1;
+      }
+      if (a === b) return 0;
+      return a < b ? -1 : 1;
+    });
+    // Group the capture-sorted ids into named occasion blocks.
+    order = occasionBlockOrder(order);
+  } else if (sort === 1 || sort === 2) {
     order.sort(function (a, b) {
       var x = names[a] || '';
       var y = names[b] || '';
@@ -502,6 +629,8 @@ function applySort(stayOn) {
       return (x < y ? -1 : 1) * (sort === 1 ? 1 : -1);
     });
   }
+  occasionLayout = null;
+  yearCache = null;
   place = {};
   for (var i = 0; i < order.length; i++) place[order[i]] = i;
   if (place[stayOn] !== undefined) view.index = place[stayOn];
@@ -519,6 +648,10 @@ function applySort(stayOn) {
 // been a different picture, and the glass would blink for no reason.
 function setSort(next) {
   if (next < 0 || next >= SORTS.length) return;
+  if (next === 3 && occasionMeta === null) {
+    if (sortBox) sortBox.value = SORTS[sort];
+    return;
+  }
   var was = current();
   // Rearranging the wall is somebody still looking at it, and a mouse gets
   // here without a touch ever setting `touchedAt`.
@@ -618,6 +751,9 @@ function requestSearch() {
 
 function onSearchInput() {
   if (!searchBox) return;
+  // Some browsers emit a redundant input/search notification. It must not
+  // invalidate the wall or start another request when the value is unchanged.
+  if (searchBox.value === query) return;
   // The query has not changed yet, so this clamps against the old wall order.
   catchScroll();
   query = searchBox.value;
@@ -626,14 +762,21 @@ function onSearchInput() {
 }
 
 function onSearchChange() {
+  if (!searchBox) return;
+  var changed = searchBox.value !== query;
   onSearchInput();
-  requestSearch();
+  // A native change event can also be the blur after an unchanged search.
+  // Only a real edit, or a debounce still waiting to fire, should submit.
+  // In particular, do not resend an already completed query on every blur.
+  if (changed || searchTimer !== null) requestSearch();
 }
 
 function onSearchKeyDown(event) {
-  if (event.key !== 'Enter') return;
+  if (!searchBox || event.key !== 'Enter') return;
   if (event.preventDefault) event.preventDefault();
-  onSearchChange();
+  if (searchBox.value !== query) onSearchInput();
+  // Enter is an explicit submit, even when the query has not changed.
+  requestSearch();
 }
 
 // ---------------------------------------------------------------
@@ -916,7 +1059,37 @@ function easeOut(t) {
 // anything animated asks for a frame from `requestPaint` and is redrawn
 // here. Text that wants to be selectable belongs in the HTML overlay
 // instead, not the canvas.
-function drawOverlays() {}
+function drawOverlays() {
+  // The year rail is visible-canvas chrome, not part of the cached wall. It
+  // stays put through a programmatic scroll such as a year jump, but not
+  // through a finger drag or a pinch/zoom transition.
+  var items = yearNavVisible() ? yearNavItems() : [];
+  var hovered = yearHover(items);
+  setYearCursor(hovered);
+  if (!items.length) return;
+  var first = items[0];
+  var last = items[items.length - 1];
+  g.fillStyle = 'rgba(0, 0, 0, 0.62)';
+  g.fillRect(
+    first.x - 4,
+    first.y - 4,
+    first.w + 8,
+    last.y + last.h - first.y + 8
+  );
+  g.font = '12px system-ui, sans-serif';
+  g.textAlign = 'center';
+  g.textBaseline = 'middle';
+  for (var i = 0; i < items.length; i++) {
+    var item = items[i];
+    var hot = item.year === hovered;
+    if (hot || item.current) {
+      g.fillStyle = hot ? '#444444' : '#333333';
+      g.fillRect(item.x, item.y, item.w, item.h);
+    }
+    g.fillStyle = hot ? '#ffffff' : item.current ? '#eeeeee' : '#888888';
+    g.fillText(item.year, item.x + item.w / 2, item.y + item.h / 2);
+  }
+}
 
 // The editing buttons belong to one photo and only exist while the temporary
 // editing overlay is up. Over a wall there is no single photo to rotate or
@@ -1486,9 +1659,218 @@ function wallStepX() {
   return wallTile() + wallGap();
 }
 
+// A derived layout is valid only while the inputs that produced it are the
+// same objects and dimensions. In particular, scrolling changes none of
+// these, so a coast does not rebuild the section index.
+function wallStateMatches(cache) {
+  return cache &&
+    cache.order === order &&
+    cache.query === query &&
+    cache.matches === searchMatches &&
+    cache.sort === sort &&
+    cache.w === W &&
+    cache.h === H &&
+    cache.meta === occasionMeta;
+}
+
+function occasionHeaderHeight() {
+  return Math.max(22, Math.round(wallTile() * 0.26));
+}
+
+// Build only section descriptors, not a cell for every photo. Each block is
+// either one named occasion or one run of ungrouped photos. A block's `top`
+// includes its optional header; `photoTop` is where its first tile row starts.
+// The blocks are contiguous, which lets hit testing and visible-row lookup use
+// a binary search instead of walking a large library on every paint.
+function occasionLayoutForWall() {
+  var cols = wallCols();
+  if (occasionLayout && wallStateMatches(occasionLayout) &&
+      occasionLayout.cols === cols) {
+    return occasionLayout;
+  }
+  var list = wallOrder();
+  var pad = wallPad();
+  var step = wallStep();
+  var header = occasionHeaderHeight();
+  var blocks = [];
+  var y = pad;
+  var start = 0;
+  while (start < list.length) {
+    var group = occasionGroup(list[start]);
+    var end = start + 1;
+    if (group) {
+      while (end < list.length) {
+        var next = occasionGroup(list[end]);
+        if (!next || next.occasion !== group.occasion) break;
+        end += 1;
+      }
+    } else {
+      while (end < list.length && !occasionGroup(list[end])) end += 1;
+    }
+    var count = end - start;
+    var rows = Math.ceil(count / cols);
+    var photoTop = y + (group ? header + pad : 0);
+    var nextY = photoTop + rows * step;
+    blocks.push({
+      start: start,
+      count: count,
+      rows: rows,
+      group: group,
+      top: y,
+      photoTop: photoTop,
+      bottom: nextY,
+      header: header,
+    });
+    y = nextY;
+    start = end;
+  }
+  occasionLayout = {
+    order: order,
+    query: query,
+    matches: searchMatches,
+    sort: sort,
+    w: W,
+    h: H,
+    meta: occasionMeta,
+    cols: cols,
+    list: list,
+    blocks: blocks,
+    height: y,
+    pad: pad,
+    step: step,
+    header: header,
+  };
+  return occasionLayout;
+}
+
+// First block whose bottom is beyond `contentY`. Blocks are ordered and
+// contiguous, so this is also the block containing a point in their padding.
+function occasionBlockIndex(layout, contentY) {
+  var lo = 0;
+  var hi = layout.blocks.length;
+  while (lo < hi) {
+    var mid = (lo + hi) >> 1;
+    if (layout.blocks[mid].bottom <= contentY) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+function occasionBlockForPosition(layout, position) {
+  var lo = 0;
+  var hi = layout.blocks.length;
+  while (lo < hi) {
+    var mid = (lo + hi) >> 1;
+    if (layout.blocks[mid].start <= position) lo = mid + 1;
+    else hi = mid;
+  }
+  if (lo === 0) return null;
+  var block = layout.blocks[lo - 1];
+  return position >= block.start && position < block.start + block.count
+    ? block
+    : null;
+}
+
+function occasionCells(atScroll) {
+  var out = [];
+  var layout = occasionLayoutForWall();
+  var list = layout.list;
+  if (!list.length) return out;
+  var y = atScroll === undefined ? scrollNow() : atScroll;
+  var box = wallBox();
+  var step = layout.step;
+  var tile = wallTile();
+  var gap = wallGap();
+  var stepX = wallStepX();
+  var cols = layout.cols;
+  var firstY = y - (WALL_SLACK_ROWS + 1) * step;
+  var lastY = y + box + WALL_SLACK_ROWS * step;
+  var first = occasionBlockIndex(layout, firstY);
+  for (var b = first; b < layout.blocks.length; b++) {
+    var block = layout.blocks[b];
+    if (block.top > lastY) break;
+    if (block.bottom < firstY) continue;
+    var localFirst = clamp(
+      Math.floor((firstY - block.photoTop) / step), 0, block.rows - 1
+    );
+    var localLast = clamp(
+      Math.floor((lastY - block.photoTop) / step), 0, block.rows - 1
+    );
+    for (var r = localFirst; r <= localLast; r++) {
+      var top = block.photoTop + r * step - y;
+      for (var c = 0; c < cols; c++) {
+        var local = r * cols + c;
+        if (local >= block.count) break;
+        var i = block.start + local;
+        out.push({
+          id: list[i],
+          i: i,
+          x: gap + c * stepX,
+          y: top,
+          w: tile,
+          h: tile,
+        });
+      }
+    }
+  }
+  return out;
+}
+
+// Header descriptors are separate from photo cells: cells remain the input to
+// thumbnail trimming and tile handoff, while headers are just visible text.
+function occasionHeaders(atScroll) {
+  var out = [];
+  var layout = occasionLayoutForWall();
+  var y = atScroll === undefined ? scrollNow() : atScroll;
+  var box = wallBox();
+  var firstY = y - layout.step;
+  var lastY = y + box + layout.step;
+  var first = occasionBlockIndex(layout, firstY);
+  for (var b = first; b < layout.blocks.length; b++) {
+    var block = layout.blocks[b];
+    if (block.top > lastY) break;
+    if (!block.group || block.bottom < firstY) continue;
+    var top = block.top - y;
+    if (top + block.header < 0 || top > box) continue;
+    out.push({
+      label: block.group.label,
+      x: wallGap(),
+      y: top,
+      w: W - wallGap() * 2,
+      h: block.header,
+    });
+  }
+  return out;
+}
+
+function occasionPlaceAt(x, y) {
+  var layout = occasionLayoutForWall();
+  var contentY = y + scrollNow();
+  if (contentY < layout.pad) return -1;
+  var index = occasionBlockIndex(layout, contentY);
+  if (index >= layout.blocks.length) return -1;
+  var block = layout.blocks[index];
+  if (contentY < block.top || contentY >= block.bottom) return -1;
+  // A header and the gutter beneath it are not photo choices.
+  if (block.group && contentY < block.photoTop) return -1;
+  var localY = contentY - block.photoTop;
+  if (localY < 0) return -1;
+  var row = Math.floor(localY / layout.step);
+  if (row >= block.rows) return -1;
+  if (localY - row * layout.step > wallTile()) return -1;
+  var dx = x - wallGap();
+  if (dx < 0) return -1;
+  var col = Math.floor(dx / wallStepX());
+  if (col >= layout.cols || dx - col * wallStepX() > wallTile()) return -1;
+  var local = row * layout.cols + col;
+  if (local >= block.count) return -1;
+  return block.start + local;
+}
+
 // How far down the wall goes: every row the order needs, with a pad above the
 // first and below the last.
 function wallHeight() {
+  if (occasionMode()) return occasionLayoutForWall().height;
   var rows = Math.ceil(wallCount() / wallCols());
   return wallPad() + rows * wallStep();
 }
@@ -1577,6 +1959,221 @@ function scrollWall(from, to, ms) {
   requestPaint();
 }
 
+// ---------------------------------------------------------------
+// Year navigation
+//
+// Year stops are content coordinates, just like tile rows. They come from
+// the active layout, including occasion headers, so jumping to a year lands
+// on the same place that drawing and hit testing use.
+// ---------------------------------------------------------------
+
+function filenameYear(name) {
+  var base = String(name || '');
+  var slash = base.lastIndexOf('/');
+  if (slash >= 0) base = base.slice(slash + 1);
+  // photo-collect output stems start with YYYYMMDD-HHMMSS.
+  var match = /^(\d{4})\d{2}\d{2}-/.exec(base);
+  return match ? match[1] : null;
+}
+
+function yearOf(id) {
+  if (sort === 3) {
+    var date = occasionDate(id);
+    return date && date.length >= 4 ? date.slice(0, 4) : null;
+  }
+  // The existing oldest/newest orders are filename orders. Their year rail
+  // follows that same ordering; it does not silently re-sort by EXIF.
+  return filenameYear(names[id]);
+}
+
+function dateSortMode() {
+  return sort === 1 || sort === 2 || occasionMode();
+}
+
+function yearStops() {
+  if (!dateSortMode()) return [];
+  if (yearCache && wallStateMatches(yearCache)) return yearCache.stops;
+  var stops = [];
+  var seen = {};
+  var cacheList;
+  if (occasionMode()) {
+    var layout = occasionLayoutForWall();
+    var list = layout.list;
+    cacheList = list;
+    for (var b = 0; b < layout.blocks.length; b++) {
+      var block = layout.blocks[b];
+      for (var local = 0; local < block.count; local++) {
+        var i = block.start + local;
+        var year = yearOf(list[i]);
+        if (!year || seen[year]) continue;
+        var row = Math.floor(local / layout.cols);
+        var top = block.photoTop + row * layout.step;
+        // If this year starts at a headed block, include its header in the
+        // jump target rather than landing below the occasion's name.
+        if (local === 0 && block.group) top = block.top;
+        seen[year] = true;
+        stops.push({ year: year, y: top });
+      }
+    }
+  } else {
+    var ordered = wallOrder();
+    cacheList = ordered;
+    var cols = wallCols();
+    for (var i = 0; i < ordered.length; i++) {
+      var year = yearOf(ordered[i]);
+      if (!year || seen[year]) continue;
+      seen[year] = true;
+      stops.push({
+        year: year,
+        y: wallPad() + Math.floor(i / cols) * wallStep(),
+      });
+    }
+  }
+  yearCache = {
+    order: order,
+    query: query,
+    matches: searchMatches,
+    sort: sort,
+    w: W,
+    h: H,
+    meta: occasionMeta,
+    list: cacheList,
+    stops: stops,
+  };
+  return stops;
+}
+
+// Stops are jump targets: the first row for each year. The highlight is a
+// separate question, answered from the photo in the row at the scroll position.
+// This matters when a name-sorted tree repeats a year or has undated photos.
+function yearAtScroll() {
+  var probe = scrollNow() + wallTile() * 0.5;
+  var row;
+  if (occasionMode()) {
+    var layout = occasionLayoutForWall();
+    if (!layout.list.length) return null;
+    var blockIndex = occasionBlockIndex(layout, probe);
+    if (blockIndex >= layout.blocks.length) return null;
+    var block = layout.blocks[blockIndex];
+    row = probe < block.photoTop ? 0 :
+      Math.floor((probe - block.photoTop) / layout.step);
+    row = clamp(row, 0, block.rows - 1);
+    var local = row * layout.cols;
+    if (local >= block.count) return null;
+    return yearOf(layout.list[block.start + local]);
+  }
+  // yearNavItems() builds yearStops() first. Reuse its filtered list rather
+  // than filtering the whole library again on every paint.
+  var list = yearCache && wallStateMatches(yearCache) && yearCache.list
+    ? yearCache.list : wallOrder();
+  if (!list.length) return null;
+  var cols = wallCols();
+  var rows = Math.ceil(list.length / cols);
+  row = Math.floor((probe - wallPad()) / wallStep());
+  row = clamp(row, 0, rows - 1);
+  return yearOf(list[row * cols]);
+}
+
+// Used only to keep a long rail's window near the current position when the
+// row itself has no recognizable year. It is not used as the highlight.
+function nearestYearIndex(stops) {
+  var current = 0;
+  var y = scrollNow() + wallTile() * 0.5;
+  for (var i = 0; i < stops.length; i++) {
+    if (stops[i].y <= y) current = i;
+    else break;
+  }
+  return current;
+}
+
+function currentYearIndex(stops) {
+  var year = yearAtScroll();
+  if (year === null) return -1;
+  for (var i = 0; i < stops.length; i++) {
+    if (stops[i].year === year) return i;
+  }
+  return -1;
+}
+
+var YEAR_NAV_WIDTH = 54;
+var YEAR_NAV_ROW = 22;
+
+// Keep the rail to the available height. For an unusually long year list it
+// follows the current year in a small window rather than covering the wall.
+function yearNavItems() {
+  var stops = yearStops();
+  if (!stops.length) return [];
+  var max = Math.max(1, Math.floor(
+    (wallBox() - wallPad() * 2 - 8) / YEAR_NAV_ROW
+  ));
+  var current = currentYearIndex(stops);
+  var anchor = current < 0 ? nearestYearIndex(stops) : current;
+  var start = 0;
+  if (stops.length > max) {
+    start = clamp(anchor - Math.floor(max / 2), 0, stops.length - max);
+  }
+  var items = [];
+  var x = W - wallPad() - YEAR_NAV_WIDTH;
+  var y = wallPad() + 4;
+  var end = Math.min(stops.length, start + max);
+  for (var i = start; i < end; i++) {
+    items.push({
+      year: stops[i].year,
+      index: i,
+      x: x,
+      y: y + (i - start) * YEAR_NAV_ROW,
+      w: YEAR_NAV_WIDTH,
+      h: YEAR_NAV_ROW,
+      current: i === current,
+    });
+  }
+  return items;
+}
+
+// A year jump is a wall glide, not a finger drag. Keep the rail up through
+// that glide so clicking a year does not make its own navigation vanish.
+// Pinches and actual touch scrolling still take the chrome away.
+function yearNavVisible() {
+  return zoom === 1 && !pinch && !zooming && !(tap && tap.drag);
+}
+
+function yearAtItems(items, x, y) {
+  for (var i = 0; i < items.length; i++) {
+    var item = items[i];
+    if (x >= item.x && x <= item.x + item.w &&
+        y >= item.y && y <= item.y + item.h) {
+      return item.year;
+    }
+  }
+  return null;
+}
+
+function yearAt(x, y) {
+  if (!yearNavVisible()) return null;
+  return yearAtItems(yearNavItems(), x, y);
+}
+
+function yearHover(items) {
+  return mouse ? yearAtItems(items, mouse.x, mouse.y) : null;
+}
+
+function setYearCursor(year) {
+  var cursor = year === null ? '' : 'pointer';
+  if (canvas.style.cursor !== cursor) canvas.style.cursor = cursor;
+}
+
+function jumpToYear(year) {
+  var stops = yearStops();
+  for (var i = 0; i < stops.length; i++) {
+    if (stops[i].year !== year) continue;
+    catchScroll();
+    touchedAt = now();
+    var target = wallClamp(stops[i].y - wallPad());
+    scrollWall(wallScroll, target, SCROLL_NUDGE);
+    return;
+  }
+}
+
 // Brings the photo on the glass into the wall, and only if it is not already
 // there. A wall opened after somebody scrolled it away would otherwise show a
 // grid with nothing in it that they were just looking at, and `drawZoom` would
@@ -1603,9 +2200,22 @@ function showCurrent() {
     }
   }
   if (position < 0) position = 0;
-  var rows = Math.ceil(list.length / wallCols());
-  var row = Math.min(Math.floor(position / wallCols()), rows - 1);
-  var top = wallPad() + row * wallStep();
+  var top;
+  if (occasionMode()) {
+    var layout = occasionLayoutForWall();
+    var block = occasionBlockForPosition(layout, position);
+    if (block) {
+      var local = position - block.start;
+      var row = Math.floor(local / layout.cols);
+      top = block.photoTop + row * layout.step;
+    } else {
+      top = wallPad();
+    }
+  } else {
+    var rows = Math.ceil(list.length / wallCols());
+    var row = Math.min(Math.floor(position / wallCols()), rows - 1);
+    top = wallPad() + row * wallStep();
+  }
   var bottom = top + wallTile();
   var y = wallScroll;
   if (bottom - y <= wallBox() && top - y >= 0) return;
@@ -1626,8 +2236,9 @@ function showCurrent() {
 //
 // Screen coordinates, including the scroll: a cell's `y` is where it is on
 // the glass this instant, which is the same arithmetic a tap is answered with.
-function cells() {
+function cells(atScroll) {
   var out = [];
+  if (occasionMode()) return occasionCells(atScroll);
   var list = wallOrder();
   var cols = wallCols();
   if (!list.length) return out;
@@ -1637,7 +2248,7 @@ function cells() {
   var step = wallStep();
   var stepX = wallStepX();
   var box = wallBox();
-  var y = scrollNow();
+  var y = atScroll === undefined ? scrollNow() : atScroll;
   var rows = Math.ceil(list.length / cols);
   var slack = WALL_SLACK_ROWS - 1;
   var first = clamp(Math.floor((y - pad - tile) / step) - slack, 0, rows - 1);
@@ -1848,10 +2459,30 @@ function flushSheet(context) {
 // Draw the wall into either the cached sheet or the visible canvas. Keeping
 // the drawing in one place means a direct scroll frame and a cached bake cannot
 // disagree about tile geometry, thumbnail requests, or the controls strip.
-function drawSheet(context, fullId) {
+function drawSheet(context, fullId, atScroll) {
   context.fillStyle = '#000000';
   context.fillRect(0, 0, W, H);
   var box = wallBox();
+  if (occasionMode()) {
+    var headers = occasionHeaders(atScroll);
+    context.fillStyle = '#111111';
+    context.font = Math.max(13, Math.round(wallTile() * 0.16)) +
+      'px system-ui, sans-serif';
+    context.textAlign = 'left';
+    context.textBaseline = 'middle';
+    for (var h = 0; h < headers.length; h++) {
+      var header = headers[h];
+      context.fillRect(header.x, header.y, header.w, header.h);
+      context.fillStyle = '#dddddd';
+      context.fillText(
+        header.label,
+        header.x + wallPad(),
+        header.y + header.h / 2,
+        header.w - wallPad() * 2
+      );
+      context.fillStyle = '#111111';
+    }
+  }
   for (var i = 0; i < sheetCells.length; i++) {
     var cell = sheetCells[i];
     var visible = cell.y < box && cell.y + cell.h > 0;
@@ -1896,7 +2527,8 @@ function drawSheet(context, fullId) {
 // Bake only when a cached representation is needed, such as a pinch or a tile
 // handoff. The settled wall uses drawSheet directly instead; see drawWall.
 function bake(fullId) {
-  sheetCells = cells();
+  var atScroll = scrollNow();
+  sheetCells = cells(atScroll);
   if (!sheet) sheet = document.createElement('canvas');
   // Only resized when it has actually changed. Setting a canvas's size
   // throws its backing store away and allocates another.
@@ -1908,7 +2540,7 @@ function bake(fullId) {
   }
   var sg = sheet.getContext('2d');
   sg.setTransform(DPR, 0, 0, DPR, 0, 0);
-  drawSheet(sg, fullId);
+  drawSheet(sg, fullId, atScroll);
   flushSheet(sg);
   sheetDirty = false;
 }
@@ -1928,12 +2560,13 @@ function drawWall(z, direct) {
     // so no flush is needed here. Invalidate the cached representation too:
     // the next pinch or handoff must not reuse a sheet from an older scroll.
     if (scrolling()) invalidateSheet();
-    sheetCells = cells();
+    var atScroll = scrollNow();
+    sheetCells = cells(atScroll);
     // Use this exact layout for trimming and drawing, even if a coast crosses
     // a row boundary while the frame is being prepared.
     trim(sheetCells);
     g.globalAlpha = 1;
-    drawSheet(g);
+    drawSheet(g, undefined, atScroll);
   } else {
     if (!sheet) bake();
     if (sheet) {
@@ -2068,6 +2701,7 @@ function openCell(id) {
 // the wall has been scrolled.
 function placeAt(x, y) {
   if (x < 0 || y < 0) return -1;
+  if (occasionMode()) return occasionPlaceAt(x, y);
   var cols = wallCols();
   var tile = wallTile();
   var dx = x - wallGap();
@@ -2085,6 +2719,7 @@ function placeAt(x, y) {
 // end of the wall. Taps and mouse prefetch use the same hit test.
 function photoAt(x, y) {
   if (y >= wallBox()) return -1;
+  if (yearAt(x, y) !== null) return -1;
   var i = placeAt(x, y);
   if (i < 0) return -1;
   var list = wallOrder();
@@ -2097,6 +2732,11 @@ function chooseAt(x, y) {
   // A choice supersedes wheel input that has not been painted yet. The hit
   // test must use the position the person actually saw, not a pending delta.
   wheelDelta = 0;
+  var year = yearAt(x, y);
+  if (year !== null) {
+    jumpToYear(year);
+    return;
+  }
   var id = photoAt(x, y);
   if (id !== -1) openCell(id);
 }
@@ -2108,6 +2748,25 @@ function prefetchMouseDown(event) {
   if (event.button !== 0 || !atWall()) return;
   var id = photoAt(event.clientX, event.clientY);
   if (id !== -1) askFor(id);
+}
+
+// The rail is canvas-drawn, so its hover state lives beside the other mouse
+// input. Repaint only when the year under the pointer changes, not for every
+// pixel of mouse movement over a tile.
+function onMouseMove(event) {
+  if (window.ontouchstart !== undefined || navigator.maxTouchPoints > 0) return;
+  var before = mouse ? yearAt(mouse.x, mouse.y) : null;
+  mouse = { x: event.clientX, y: event.clientY };
+  var after = yearAt(mouse.x, mouse.y);
+  setYearCursor(after);
+  if (before !== after) requestPaint();
+}
+
+function onMouseLeave() {
+  var before = mouse ? yearAt(mouse.x, mouse.y) : null;
+  mouse = null;
+  setYearCursor(null);
+  if (before !== null) requestPaint();
 }
 
 // Touch devices never take this path.
@@ -2455,6 +3114,13 @@ function wasRenumbered(photos) {
 
 function onWelcome(msg) {
   var was = current();
+  // A new socket gets a new occasion snapshot. Until it arrives, do not let
+  // an old database's groups or an unavailable sort survive the welcome.
+  occasionMeta = null;
+  occasionLayout = null;
+  yearCache = null;
+  if (occasionOption) occasionOption.disabled = true;
+  if (sort === 3) sort = 0;
   // A restart usually numbers its photos afresh, so an id from an old run
   // belongs to some other file and everything held against those numbers
   // goes. The seed catches a new run, but not a run started on a changed
@@ -2514,6 +3180,52 @@ function onWelcome(msg) {
   requestSearch();
 }
 
+// The server pushed a read-only capture/occasion snapshot after the welcome.
+// Ignore ids that are not in this listing; a hide can land while SQLite is
+// being read, and an old response must not resurrect one in the wall model.
+function onOccasions(entries) {
+  var meta = {};
+  for (var i = 0; i < entries.length; i++) {
+    var entry = entries[i];
+    if (names[entry.i] === undefined) continue;
+    var taken = usableOccasionDate(entry.t) ? entry.t : null;
+    meta[entry.i] = {
+      taken: taken,
+      occasion: taken ? entry.o || null : null,
+      label: taken ? entry.l || null : null,
+    };
+  }
+  if (!hasUsableOccasionDate(meta)) {
+    // A successful SQLite read with no capture dates still cannot provide a
+    // chronological view. Fall back cleanly if a sort was already selected.
+    occasionMeta = null;
+    occasionLayout = null;
+    yearCache = null;
+    if (occasionOption) occasionOption.disabled = true;
+    if (sort === 3) {
+      sort = 0;
+      applySort(current());
+      wallScroll = wallClamp(wallScroll);
+      showCurrent();
+      invalidateSheet();
+      requestPaint();
+    }
+    return;
+  }
+  occasionMeta = meta;
+  occasionLayout = null;
+  yearCache = null;
+  if (occasionOption) occasionOption.disabled = false;
+  if (sort === 3) {
+    var was = current();
+    applySort(was);
+    wallScroll = wallClamp(wallScroll);
+    showCurrent();
+    invalidateSheet();
+    requestPaint();
+  }
+}
+
 // A photo left the library. The place it held is gone and every place after
 // it has shifted — which is exactly the bookkeeping the id exists to avoid:
 // the announcement names the photo, this side finds it in its own list, and
@@ -2542,6 +3254,19 @@ function onRemoved(id) {
   delete thumbAsked[id];
   delete refreshOrientation[id];
   delete names[id];
+  if (occasionMeta) delete occasionMeta[id];
+  var occasionsUsable = hasUsableOccasionDate(occasionMeta);
+  if (occasionOption) occasionOption.disabled = !occasionsUsable;
+  if (!occasionsUsable) {
+    occasionMeta = null;
+    if (sort === 3) {
+      sort = 0;
+      if (sortBox) sortBox.value = SORTS[0];
+      applySort(current());
+    }
+  }
+  occasionLayout = null;
+  yearCache = null;
   delete asked[id];
   // The glass was showing the photo that went: let `reveal` pick the next
   // one that is actually held rather than naming one that is not.
@@ -2593,6 +3318,7 @@ function onMessage(text) {
     return;
   }
   if (msg.type === 'welcome') onWelcome(msg);
+  else if (msg.type === 'occasions') onOccasions(msg.photos || []);
   else if (msg.type === 'removed') onRemoved(msg.id);
   else if (msg.type === 'thumb') onThumb(msg.id);
   else if (msg.type === 'rotated') onRotated(msg.id, msg.orientation);
@@ -2982,7 +3708,9 @@ function onClick(event) {
   if (window.ontouchstart !== undefined || navigator.maxTouchPoints > 0) {
     return;
   }
-  if (atWall()) {
+  // A year jump keeps the rail visible while it glides. Let another year
+  // be chosen during that glide, but do not open a tile against moving cells.
+  if (atWall() || yearAt(event.clientX, event.clientY) !== null) {
     chooseAt(event.clientX, event.clientY);
     return;
   }
@@ -3123,7 +3851,10 @@ canvas.addEventListener('wheel', onWheel, false);
 // A primary mouse press can warm the tile that a release will open. Touch
 // and scrolling never use this path; see onMouseDown.
 canvas.addEventListener('mousedown', onMouseDown, false);
+canvas.addEventListener('mousemove', onMouseMove, false);
+canvas.addEventListener('mouseleave', onMouseLeave, false);
 
+if (occasionOption) occasionOption.disabled = true;
 resize();
 connect();
 // The slideshow lives here now: this is the only timer, and it is what

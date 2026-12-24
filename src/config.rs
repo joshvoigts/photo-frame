@@ -40,7 +40,7 @@ pub struct Config {
   /// `PHOTO_ADDR`.
   pub addr: String,
   /// The library: the folder holding `final/`, `exclude/` and `thumbs/`.
-  /// `PHOTO_COLLECT_DB`, when set, is a separate read-only caption index.
+  /// `PHOTO_COLLECT_DB`, when set, is a separate read-only metadata index.
   pub library: PathBuf,
   /// How long a photo stays up before the slideshow moves on. Sent to
   /// every display on connect as its starting point.
@@ -51,8 +51,9 @@ pub struct Config {
   /// means a fresh seed each run, so a restart starts somewhere new;
   /// setting it pins the order.
   pub seed: Option<u64>,
-  /// Optional photo-collect SQLite database, opened read-only for captions.
-  /// Unset makes searches filename-only.
+  /// Optional photo-collect SQLite database, opened read-only for captions
+  /// and the occasion wall. Unset makes searches filename-only and disables
+  /// occasion sorting.
   pub collect_db: Option<PathBuf>,
 }
 

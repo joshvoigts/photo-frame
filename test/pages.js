@@ -101,6 +101,7 @@ function documentStub() {
     rotate: element('button'),
     search: element('input'),
     'sort-select': element('select'),
+    'occasion-sort': element('option'),
     'wall-controls': element('div'),
     summary: element('p'),
     log: element('pre'),

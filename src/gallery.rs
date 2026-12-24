@@ -29,7 +29,7 @@ pub struct Gallery {
   library: Library,
   /// Where hide moves a photo: the frame's word for `exclude/`.
   exclude: PathBuf,
-  /// Optional photo-collect database used only as a read-only caption source.
+  /// Optional photo-collect database used as a read-only metadata source.
   collect_db: Option<PathBuf>,
   /// The house defaults a display starts from, and the listing it starts
   /// ordering from. Kept whole rather than rebuilt per connection, so the
@@ -76,13 +76,13 @@ impl Gallery {
     self.library.listing()
   }
 
-  /// Photos for a search snapshot, in the same stable id order as the
+  /// Photos for a metadata snapshot, in the same stable id order as the
   /// welcome.
   pub fn search_photos(&self) -> Vec<SearchPhoto> {
     self.library.search_photos()
   }
 
-  /// The optional caption database, cloned so no gallery lock is held during
+  /// The optional metadata database, cloned so no gallery lock is held during
   /// the blocking database read.
   pub fn collect_db(&self) -> Option<PathBuf> {
     self.collect_db.clone()

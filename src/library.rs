@@ -32,11 +32,11 @@ pub struct Photo {
   pub canonical_path: PathBuf,
 }
 
-/// One photo in a search snapshot. The paths are cloned only when a search
-/// is requested; the blocking search task then owns this snapshot and never
-/// holds the gallery lock while reading the caption database. `path` is
+/// One photo in a consistent metadata snapshot. The paths are cloned only
+/// when metadata is requested; the blocking task then owns this snapshot and
+/// never holds the gallery lock while reading the database. `path` is
 /// photo-collect's directory-entry spelling; `canonical_path` is an alternate
-/// caption key for symlinked photos.
+/// key for symlinked photos.
 pub struct SearchPhoto {
   pub id: u32,
   pub path: PathBuf,
@@ -150,10 +150,9 @@ impl Library {
       .collect()
   }
 
-  /// A consistent snapshot for an explicit caption search. Keeping this
-  /// separate from `listing` means the normal welcome stays small and the
-  /// search task can own its paths without borrowing the gallery across an
-  /// await.
+  /// A consistent snapshot for metadata reads. Keeping this separate from
+  /// `listing` means the normal welcome stays small and the blocking task can
+  /// own its paths without borrowing the gallery across an await.
   pub fn search_photos(&self) -> Vec<SearchPhoto> {
     (0..self.photos.len())
       .map(|index| SearchPhoto {

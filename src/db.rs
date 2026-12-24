@@ -1,9 +1,10 @@
-//! Optional read-only access to photo-collect's caption database.
+//! Optional read-only access to photo-collect's metadata database.
 //!
 //! The frame's scanned library remains the source of photo membership. This
-//! module only supplies captions keyed by the database's `out_path`; paths are
-//! matched against the frame's scanned and canonical spellings by the search
-//! code. Non-UTF-8 paths are left to filename search rather than being lossy.
+//! module supplies captions and capture/occasion metadata keyed by the
+//! database's `out_path`; paths are matched against the frame's scanned and
+//! canonical spellings by the callers. Non-UTF-8 paths are left to filename
+//! search rather than being lossy.
 
 use rusqlite::{Connection, OpenFlags};
 use std::{
@@ -89,6 +90,132 @@ pub fn captions(
   }
   transaction.commit()?;
   Ok(captions)
+}
+
+/// The capture and occasion facts needed by the frame's occasion wall.
+///
+/// This is deliberately separate from [`captions`]: caption search supports
+/// small test databases and older caption-only schemas, while occasion mode
+/// needs the timestamp and the two occasion tables as well. A path claimed by
+/// more than one photo row is omitted rather than guessing which row owns it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OccasionMetadata {
+  pub taken_at: Option<String>,
+  pub occasion_id: Option<String>,
+  pub label: Option<String>,
+}
+
+fn timestamp_number(
+  value: &str,
+  start: usize,
+  end: usize,
+) -> Option<u32> {
+  value.get(start..end)?.parse().ok()
+}
+
+fn parse_taken_at(value: &str) -> Option<bool> {
+  if value.len() != 15
+    || !value.is_ascii()
+    || value.as_bytes()[8] != b'-'
+  {
+    return None;
+  }
+  let year = timestamp_number(value, 0, 4)?;
+  let month = timestamp_number(value, 4, 6)?;
+  let day = timestamp_number(value, 6, 8)?;
+  let hour = timestamp_number(value, 9, 11)?;
+  let minute = timestamp_number(value, 11, 13)?;
+  let second = timestamp_number(value, 13, 15)?;
+  let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+  let days: u32 = match month {
+    1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+    4 | 6 | 9 | 11 => 30,
+    2 if leap => 29,
+    2 => 28,
+    _ => return None,
+  };
+  Some(
+    (1970..=2200).contains(&year)
+      && (1..=days).contains(&day)
+      && hour <= 23
+      && minute <= 59
+      && second <= 60,
+  )
+}
+
+/// Whether a value is a real photo-collect capture timestamp.
+///
+/// The normalized spelling is `YYYYMMDD-HHMMSS`. The bounds deliberately
+/// match photo-collect's parser, including its allowance for leap second 60.
+pub fn usable_taken_at(value: &str) -> bool {
+  parse_taken_at(value).unwrap_or(false)
+}
+
+/// Read capture timestamps and occasion labels for the current photo paths.
+///
+/// The label is kept separate from `occasion_id`; the server decides whether a
+/// group is usable. In particular, an unnamed occasion is not turned into a
+/// headed section just because its derived id is present. The read-only
+/// transaction and bounded path batches match caption search, so this never
+/// creates or modifies the photo-collect database.
+pub fn occasion_metadata(
+  path: &Path,
+  photo_paths: &[&Path],
+) -> Result<HashMap<PathBuf, OccasionMetadata>, rusqlite::Error> {
+  if photo_paths.is_empty() {
+    return Ok(HashMap::new());
+  }
+
+  let mut connection = Connection::open_with_flags(
+    path,
+    OpenFlags::SQLITE_OPEN_READ_ONLY,
+  )?;
+  connection.busy_timeout(Duration::from_millis(250))?;
+  let transaction = connection.transaction()?;
+
+  let mut seen = HashSet::new();
+  let paths: Vec<&Path> = photo_paths
+    .iter()
+    .copied()
+    .filter(|path| path.to_str().is_some())
+    .filter(|path| seen.insert(*path))
+    .collect();
+
+  let mut found = HashMap::new();
+  for batch in paths.chunks(PATH_BATCH) {
+    let placeholders = vec!["?"; batch.len()].join(",");
+    let sql = format!(
+      "SELECT p.out_path, p.taken_at, p.occasion_id, n.name \
+         FROM photos p \
+         LEFT JOIN occasion_names n ON n.occasion_id = p.occasion_id \
+        WHERE p.out_path IN ({placeholders}) \
+        GROUP BY p.out_path \
+       HAVING COUNT(*) = 1"
+    );
+    let mut statement = transaction.prepare(&sql)?;
+    let rows = statement.query_map(
+      rusqlite::params_from_iter(
+        batch.iter().map(|path| path.to_str().unwrap().to_owned()),
+      ),
+      |row| {
+        let out_path: String = row.get(0)?;
+        Ok((
+          PathBuf::from(out_path),
+          OccasionMetadata {
+            taken_at: row.get(1)?,
+            occasion_id: row.get(2)?,
+            label: row.get(3)?,
+          },
+        ))
+      },
+    )?;
+    for row in rows {
+      let (path, metadata) = row?;
+      found.insert(path, metadata);
+    }
+  }
+  transaction.commit()?;
+  Ok(found)
 }
 
 #[cfg(test)]
@@ -284,6 +411,99 @@ mod tests {
       Some(last.as_str())
     );
     std::fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[test]
+  fn reads_capture_dates_and_occasion_labels_without_guessing_duplicates(
+  ) {
+    let dir = scratch("occasions");
+    let database = dir.join("db.sqlite3");
+    let named = dir.join("final/named.jpg");
+    let unnamed = dir.join("final/unnamed.jpg");
+    let duplicate = dir.join("final/duplicate.jpg");
+    {
+      let connection = Connection::open(&database).unwrap();
+      connection
+        .execute(
+          "CREATE TABLE photos (out_path TEXT, taken_at TEXT, occasion_id TEXT)",
+          [],
+        )
+        .unwrap();
+      connection
+        .execute(
+          "CREATE TABLE occasion_names (occasion_id TEXT PRIMARY KEY, name TEXT NOT NULL)",
+          [],
+        )
+        .unwrap();
+      connection
+        .execute(
+          "INSERT INTO photos (out_path, taken_at, occasion_id) VALUES (?1, ?2, ?3)",
+          params![named.to_string_lossy(), "20240101-010000", "a"],
+        )
+        .unwrap();
+      connection
+        .execute(
+          "INSERT INTO photos (out_path, taken_at, occasion_id) VALUES (?1, ?2, ?3)",
+          params![unnamed.to_string_lossy(), "20240102-010000", "u"],
+        )
+        .unwrap();
+      for taken in ["20240103-010000", "20240103-020000"] {
+        connection
+          .execute(
+            "INSERT INTO photos (out_path, taken_at, occasion_id) VALUES (?1, ?2, ?3)",
+            params![duplicate.to_string_lossy(), taken, "d"],
+          )
+          .unwrap();
+      }
+      connection
+        .execute(
+          "INSERT INTO occasion_names (occasion_id, name) VALUES (?1, ?2)",
+          params!["a", "Alpha"],
+        )
+        .unwrap();
+    }
+
+    let found = occasion_metadata(
+      &database,
+      &[named.as_path(), unnamed.as_path(), duplicate.as_path()],
+    )
+    .unwrap();
+    let named_meta = found.get(&named).unwrap();
+    assert_eq!(
+      named_meta.taken_at.as_deref(),
+      Some("20240101-010000")
+    );
+    assert_eq!(named_meta.occasion_id.as_deref(), Some("a"));
+    assert_eq!(named_meta.label.as_deref(), Some("Alpha"));
+    assert_eq!(
+      found.get(&unnamed).unwrap().label,
+      None,
+      "an unnamed group remains distinguishable from a named one"
+    );
+    assert!(
+      !found.contains_key(&duplicate),
+      "two rows for one output path are not a safe metadata source"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[test]
+  fn occasion_timestamps_are_normalized_and_real() {
+    assert!(usable_taken_at("19700101-000000"));
+    assert!(usable_taken_at("20240229-235960"));
+    assert!(usable_taken_at("22001231-235959"));
+    for value in [
+      "",
+      "sometime in june",
+      "20230229-000000",
+      "20241301-000000",
+      "20240101-240000",
+      "20240101-006000",
+      "20240101_000000",
+      "20240101-00000x",
+    ] {
+      assert!(!usable_taken_at(value), "accepted {value:?}");
+    }
   }
 
   #[test]

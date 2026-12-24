@@ -1,3 +1,4 @@
+use crate::db::OccasionMetadata;
 use crate::exif;
 use crate::exif_write;
 use crate::gallery::Gallery;
@@ -368,6 +369,142 @@ fn spawn_search_worker(
   });
 }
 
+/// Choose one metadata row for a scanned photo, refusing conflicting
+/// scanned/canonical claims just as caption search does.
+fn photo_occasion_metadata<'a>(
+  photo: &library::SearchPhoto,
+  metadata: &'a HashMap<PathBuf, OccasionMetadata>,
+) -> Option<&'a OccasionMetadata> {
+  let scanned = metadata.get(&photo.path);
+  let canonical = metadata.get(&photo.canonical_path);
+  match (scanned, canonical) {
+    (Some(a), Some(b)) if a != b => None,
+    (Some(a), _) => Some(a),
+    (_, Some(b)) => Some(b),
+    _ => None,
+  }
+}
+
+/// Turn database rows into the compact wire snapshot. Only a real normalized
+/// capture timestamp is usable. A label without an occasion id, an id without
+/// a label, or a missing/invalid date is not a headed occasion: the photo sorts
+/// as an ordinary photo.
+fn occasion_entries(
+  photos: &[library::SearchPhoto],
+  metadata: &HashMap<PathBuf, OccasionMetadata>,
+) -> Vec<protocol::OccasionEntry> {
+  photos
+    .iter()
+    .map(|photo| {
+      let (taken_at, occasion_id, label) =
+        match photo_occasion_metadata(photo, metadata) {
+          Some(meta) => {
+            let taken_at = match meta.taken_at.clone() {
+              Some(value) if crate::db::usable_taken_at(&value) => {
+                Some(value)
+              }
+              _ => None,
+            };
+            let group = if taken_at.is_some() {
+              match (meta.occasion_id.clone(), meta.label.clone()) {
+                (Some(id), Some(label))
+                  if !id.is_empty() && !label.is_empty() =>
+                {
+                  (Some(id), Some(label))
+                }
+                _ => (None, None),
+              }
+            } else {
+              (None, None)
+            };
+            (taken_at, group.0, group.1)
+          }
+          None => (None, None, None),
+        };
+      protocol::OccasionEntry {
+        id: photo.id,
+        taken_at,
+        occasion_id,
+        label,
+      }
+    })
+    .collect()
+}
+
+/// Load the occasion snapshot off the event loop. The snapshot is pushed after
+/// the welcome, so a display never has to request it or wait before showing
+/// its slideshow. The shared permit bounds concurrent SQLite reads; each
+/// connection still takes its own snapshot.
+async fn load_occasions(
+  gallery: Arc<Mutex<Gallery>>,
+  tx: UnboundedSender<Message>,
+  permits: Arc<Semaphore>,
+) {
+  let configured = { gallery.lock().await.collect_db().is_some() };
+  if !configured || tx.is_closed() {
+    return;
+  }
+  let _permit = match permits.acquire_owned().await {
+    Ok(permit) => permit,
+    Err(_) => return,
+  };
+  let (photos, path) = {
+    let gallery = gallery.lock().await;
+    match gallery.collect_db() {
+      Some(path) => (gallery.search_photos(), path),
+      None => return,
+    }
+  };
+  if tx.is_closed() {
+    return;
+  }
+  let database = path.clone();
+  let result = task::spawn_blocking(move || {
+    let mut paths = Vec::with_capacity(photos.len() * 2);
+    for photo in &photos {
+      paths.push(photo.path.as_path());
+      if photo.canonical_path != photo.path {
+        paths.push(photo.canonical_path.as_path());
+      }
+    }
+    let metadata = crate::db::occasion_metadata(&database, &paths)?;
+    Ok::<_, rusqlite::Error>(occasion_entries(&photos, &metadata))
+  })
+  .await;
+  let entries = match result {
+    Ok(Ok(entries)) => entries,
+    Ok(Err(err)) => {
+      eprintln!(
+        "could not read occasion database {}: {err}",
+        path.display()
+      );
+      return;
+    }
+    Err(err) => {
+      eprintln!("occasion metadata task failed: {err}");
+      return;
+    }
+  };
+  // A snapshot with no capture dates cannot provide a chronological view.
+  // Leave the client's occasion option disabled in that case as well.
+  if !entries.iter().any(|entry| entry.taken_at.is_some()) {
+    return;
+  }
+  if !tx.is_closed() {
+    let _ = tx.unbounded_send(protocol::occasions(entries));
+  }
+}
+
+fn spawn_occasion_load(
+  gallery: Arc<Mutex<Gallery>>,
+  tx: UnboundedSender<Message>,
+  permits: Arc<Semaphore>,
+) {
+  task::spawn(async move {
+    load_occasions(gallery, tx, permits).await;
+  });
+}
+
 /// Runs the read/write loops for one connected display.
 ///
 /// Everything a display asks for is answered from here: the server keeps
@@ -396,6 +533,13 @@ async fn client_loop(
   // sender and lets it exit after any already-running scan finishes.
   let (search_tx, search_rx) =
     watch::channel::<Option<SearchRequest>>(None);
+  // Occasion metadata is a one-time snapshot for this socket. It is pushed
+  // after the welcome and never holds up the slideshow or the photo reads.
+  spawn_occasion_load(
+    gallery.clone(),
+    tx.clone(),
+    search_permits.clone(),
+  );
   spawn_search_worker(
     gallery.clone(),
     tx.clone(),
@@ -1409,6 +1553,165 @@ mod tests {
       "reloading the listing revokes the old tile: {removed:?}"
     );
 
+    std::fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[test]
+  fn occasion_wire_entries_drop_unnamed_groups_and_conflicting_paths()
+  {
+    let named = library::SearchPhoto {
+      id: 1,
+      path: PathBuf::from("named.jpg"),
+      canonical_path: PathBuf::from("named.jpg"),
+      name: "named.jpg".into(),
+    };
+    let unnamed = library::SearchPhoto {
+      id: 2,
+      path: PathBuf::from("unnamed.jpg"),
+      canonical_path: PathBuf::from("unnamed.jpg"),
+      name: "unnamed.jpg".into(),
+    };
+    let conflict = library::SearchPhoto {
+      id: 3,
+      path: PathBuf::from("link.jpg"),
+      canonical_path: PathBuf::from("target.jpg"),
+      name: "link.jpg".into(),
+    };
+    let mut metadata = HashMap::new();
+    metadata.insert(
+      named.path.clone(),
+      OccasionMetadata {
+        taken_at: Some("20240101-010000".into()),
+        occasion_id: Some("a".into()),
+        label: Some("Alpha".into()),
+      },
+    );
+    metadata.insert(
+      unnamed.path.clone(),
+      OccasionMetadata {
+        taken_at: Some("20240102-010000".into()),
+        occasion_id: Some("u".into()),
+        label: None,
+      },
+    );
+    metadata.insert(
+      conflict.path.clone(),
+      OccasionMetadata {
+        taken_at: Some("20240103-010000".into()),
+        occasion_id: Some("x".into()),
+        label: Some("scanned".into()),
+      },
+    );
+    metadata.insert(
+      conflict.canonical_path.clone(),
+      OccasionMetadata {
+        taken_at: Some("20240103-010000".into()),
+        occasion_id: Some("x".into()),
+        label: Some("canonical".into()),
+      },
+    );
+
+    let entries =
+      occasion_entries(&[named, unnamed, conflict], &metadata);
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[0].occasion_id.as_deref(), Some("a"));
+    assert_eq!(entries[0].label.as_deref(), Some("Alpha"));
+    assert_eq!(
+      entries[1].taken_at.as_deref(),
+      Some("20240102-010000")
+    );
+    assert!(
+      entries[1].occasion_id.is_none() && entries[1].label.is_none(),
+      "an unnamed occasion is an ordinary dated photo on the wire"
+    );
+    assert!(
+      entries[2].taken_at.is_none()
+        && entries[2].occasion_id.is_none()
+        && entries[2].label.is_none(),
+      "conflicting path spellings are not guessed"
+    );
+  }
+
+  #[test]
+  fn occasion_entries_reject_invalid_capture_dates() {
+    let photo = library::SearchPhoto {
+      id: 1,
+      path: PathBuf::from("bad.jpg"),
+      canonical_path: PathBuf::from("bad.jpg"),
+      name: "bad.jpg".into(),
+    };
+    let mut metadata = HashMap::new();
+    metadata.insert(
+      photo.path.clone(),
+      OccasionMetadata {
+        taken_at: Some("sometime in june".into()),
+        occasion_id: Some("a".into()),
+        label: Some("Alpha".into()),
+      },
+    );
+    let entries = occasion_entries(&[photo], &metadata);
+    assert_eq!(entries.len(), 1);
+    assert!(entries[0].taken_at.is_none());
+    assert!(entries[0].occasion_id.is_none());
+    assert!(entries[0].label.is_none());
+  }
+
+  #[tokio::test(flavor = "current_thread")]
+  async fn occasion_load_pushes_a_snapshot_after_reading_sqlite() {
+    use crate::library::Library;
+    use rusqlite::{params, Connection};
+    use std::time::Duration;
+
+    let dir =
+      std::fs::canonicalize(scratch("occasion-load")).unwrap();
+    touch(&dir, "named.jpg");
+    let photo = dir.join("named.jpg");
+    let database = dir.join("occasions.sqlite3");
+    {
+      let connection = Connection::open(&database).unwrap();
+      connection
+        .execute(
+          "CREATE TABLE photos (out_path TEXT, taken_at TEXT, occasion_id TEXT)",
+          [],
+        )
+        .unwrap();
+      connection
+        .execute(
+          "CREATE TABLE occasion_names (occasion_id TEXT PRIMARY KEY, name TEXT NOT NULL)",
+          [],
+        )
+        .unwrap();
+      connection
+        .execute(
+          "INSERT INTO photos (out_path, taken_at, occasion_id) VALUES (?1, ?2, ?3)",
+          params![photo.to_string_lossy(), "20240101-010000", "a"],
+        )
+        .unwrap();
+      connection
+        .execute(
+          "INSERT INTO occasion_names (occasion_id, name) VALUES (?1, ?2)",
+          params!["a", "Alpha"],
+        )
+        .unwrap();
+    }
+    let library = Library::scan(&dir, 1).unwrap();
+    let gallery = Arc::new(Mutex::new(Gallery::new(
+      library,
+      dir.join("exclude"),
+      1,
+      Duration::from_secs(1),
+      Duration::from_secs(1),
+      false,
+      Some(database),
+    )));
+    let (tx, mut rx) = unbounded::<Message>();
+    let permits = Arc::new(Semaphore::new(1));
+    load_occasions(gallery, tx, permits).await;
+    let message = rx.try_recv().unwrap();
+    let text = message.to_text().unwrap();
+    assert!(text.contains("\"type\":\"occasions\""), "{text}");
+    assert!(text.contains("\"t\":\"20240101-010000\""), "{text}");
+    assert!(text.contains("\"l\":\"Alpha\""), "{text}");
     std::fs::remove_dir_all(&dir).unwrap();
   }
 

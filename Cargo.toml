@@ -18,7 +18,7 @@ image = { version = "0.25", default-features = false, features = [
   "png",
   "gif",
 ] }
-# Optional at runtime: PHOTO_COLLECT_DB enables read-only caption lookup.
+# Optional at runtime: PHOTO_COLLECT_DB enables read-only caption and occasion metadata lookup.
 # Bundled SQLite keeps the frame independent of a system SQLite installation.
 rusqlite = { version = "0.43", features = ["bundled"] }
 futures-channel = "0.3"

@@ -55,6 +55,7 @@
       <option value="shuffle">Shuffle</option>
       <option value="oldest">Oldest first</option>
       <option value="newest">Newest first</option>
+      <option id="occasion-sort" value="occasions" disabled>Occasions</option>
     </select>
   </div>
   <button id="rotate" type="button">&#8635;</button>
@@ -174,6 +175,10 @@
         names[i] = nameOf(i);
       }
       sort = 0;
+      occasionMeta = null;
+      occasionLayout = null;
+      yearCache = null;
+      if (occasionOption) occasionOption.disabled = true;
       query = '';
       searchMatches = null;
       searchPending = false;
@@ -212,6 +217,8 @@
       wallScroll = 0;
       wheelDelta = 0;
       touchedAt = 0;
+      mouse = null;
+      canvas.style.cursor = '';
       view.pausedUntil = 0;
       sheet = null;
       sheetCells = [];
@@ -2005,6 +2012,39 @@
     searchMatches = localMatches(query);
     same('clearing the query restores every photo', wallOrder(), ids(20));
 
+    // A native change event is also fired when the search field loses focus.
+    // It must not repeat a completed search or invalidate an unchanged wall.
+    (function () {
+      reset(20, 10);
+      zoom = 1;
+      var previousSocket = socket;
+      var sent = [];
+      socket = {
+        readyState: WebSocket.OPEN,
+        send: function (text) { sent.push(JSON.parse(text)); },
+      };
+      searchBox.value = nameOf(7);
+      onSearchInput();
+      // Simulate the debounce and its completed server response having settled.
+      searchTimer = null;
+      searchSent = 0;
+      searchPending = false;
+      sheetDirty = false;
+      queued = false;
+      onSearchChange();
+      check('an unchanged search change does not resubmit', sent.length, 0);
+      check('and leaves the completed wall clean', sheetDirty, false);
+      check('and does not schedule another paint', queued, false);
+
+      // A real edit still takes the immediate-submit path on change.
+      searchBox.value = nameOf(8);
+      onSearchChange();
+      check('a changed search still submits', sent.length, 1);
+      check('and sends the new query', sent[0].q, nameOf(8));
+      socket = previousSocket;
+      reset(20, 10);
+    })();
+
     zoom = 0;
     renderChrome();
     check('the controls are hidden on a photo', wallControls.hidden, true);
@@ -2193,6 +2233,257 @@
     tick();
     check('and no longer', zooming.to, 0);
     zooming = null;
+
+    // ---------------------------------------------------------
+    // Occasions and the year rail
+    // ---------------------------------------------------------
+
+    (function () {
+      glass(1024, 768);
+      reset(10, 0);
+      onOccasions([
+        { i: 0, t: '20230101-000000' },
+        { i: 1, t: '20240101-010000', o: 'a', l: 'Alpha' },
+        { i: 2, t: '20240101-020000', o: 'a', l: 'Alpha' },
+        { i: 3, t: '20240101-030000', o: 'a', l: 'Alpha' },
+        { i: 4, t: '20240101-040000', o: 'a', l: 'Alpha' },
+        // An id without a label is an ordinary photo, not a section.
+        { i: 5, t: '20240102-010000', o: 'unnamed' },
+        { i: 6, t: '20240102-020000', o: 'b', l: 'Beta' },
+        { i: 7, t: '20240102-030000', o: 'b', l: 'Beta' },
+        { i: 8, t: '20250101-010000' },
+        { i: 9, t: '20250101-020000' }
+      ]);
+      sort = 3;
+      applySort(0);
+      zoom = 1;
+      wallScroll = 0;
+      wallGlide = null;
+      tap = null;
+      var layout = occasionLayoutForWall();
+      check('occasion mode is active with a snapshot', occasionMode(), true);
+      check('the snapshot enables the sort option', occasionOption.disabled, false);
+      same('the fixture is in capture order', order, ids(10));
+      check('named and ungrouped runs make five blocks', layout.blocks.length, 5);
+      check('the first named block has its label', layout.blocks[1].group.label, 'Alpha');
+      check('four photos in three columns leave a partial row', layout.blocks[1].rows, 2);
+      check('an unnamed occasion has no group', layout.blocks[2].group, null);
+
+      // Walking the whole wall must still reach every photo exactly once in
+      // the union of the visible bands, despite the extra header rows.
+      var seen = {};
+      for (var y = 0; y <= wallMax(); y += wallStep()) {
+        wallScroll = y;
+        var visible = cells();
+        for (var i = 0; i < visible.length; i++) seen[visible[i].id] = true;
+      }
+      visible = cells();
+      for (var i = 0; i < visible.length; i++) seen[visible[i].id] = true;
+      var missing = [];
+      for (var i = 0; i < 10; i++) if (!seen[i]) missing.push(i);
+      same('occasion headers do not hide any photos', missing, []);
+
+      // Hit testing uses the same variable-height layout as drawing.
+      var alpha = layout.blocks[1];
+      wallScroll = alpha.photoTop - wallPad();
+      var alphaCells = cells();
+      var target = null;
+      for (var i = 0; i < alphaCells.length; i++) {
+        if (alphaCells[i].id === 1) target = alphaCells[i];
+      }
+      check('the first named tile is visible', target !== null, true);
+      if (target) {
+        check('a named tile answers its own hit test',
+          placeAt(target.x + 1, target.y + 1), target.i);
+      }
+      wallScroll = alpha.top - wallPad();
+      check('a occasion header is not a photo',
+        placeAt(wallGap() + 2, wallPad() + 2), -1);
+      wallScroll = alpha.photoTop - wallPad();
+      var blankX = wallGap() + wallStepX() + 2;
+      var blankY = alpha.photoTop + layout.step - wallScroll + 2;
+      check('the unused cell in a partial row holds nothing',
+        placeAt(blankX, blankY), -1);
+
+      wallScroll = 0;
+      wallGlide = null;
+      var stops = yearStops();
+      var years = [];
+      for (var i = 0; i < stops.length; i++) years.push(stops[i].year);
+      same('the year rail follows capture years', years, ['2023', '2024', '2025']);
+      var items = yearNavItems();
+      check('the year rail has something to show', items.length > 0, true);
+      check('the first year is current at the top', items[0].year, '2023');
+      check('a year label is clickable',
+        yearAt(items[0].x + 2, items[0].y + 2), '2023');
+
+      // The canvas uses the same rectangles for hover and for clicking. A
+      // hovered non-current year must get its own fill, not just a cursor.
+      var hoverItem = items[1];
+      var hoverFills = 0;
+      var realFillRect = g.fillRect;
+      g.fillRect = function (x, y, w, h) {
+        if (x === hoverItem.x && y === hoverItem.y &&
+            w === hoverItem.w && h === hoverItem.h) hoverFills += 1;
+        return realFillRect.apply(this, arguments);
+      };
+      onMouseMove({
+        clientX: hoverItem.x + 2,
+        clientY: hoverItem.y + 2,
+      });
+      drawOverlays();
+      g.fillRect = realFillRect;
+      check('a year button shows a hand cursor', canvas.style.cursor, 'pointer');
+      check('a year button paints its hover effect', hoverFills > 0, true);
+      onMouseLeave();
+      check('leaving the canvas clears the hand cursor', canvas.style.cursor, '');
+      same('leaving the canvas clears the hovered year', yearHover(items), null);
+      queued = false;
+
+      jumpToYear('2025');
+      var targetY = wallClamp(stops[stops.length - 1].y - wallPad());
+      check('clicking a year scrolls to its layout position', wallGlide.to, targetY);
+      check('the year jump is a moving wall', atWall(), false);
+      var yearTextDraws = 0;
+      var realFillText = g.fillText;
+      g.fillText = function () { yearTextDraws += 1; };
+      drawOverlays();
+      g.fillText = realFillText;
+      check('the year rail stays drawn during the jump', yearTextDraws > 0, true);
+      wallGlide = null;
+      bake();
+      drawOverlays();
+      check('the occasion wall and year rail complete a draw', sheetDirty, false);
+
+      // Dates, not ids or filename order, drive the occasion ordering.
+      reset(3, 0);
+      onOccasions([
+        { i: 0, t: '20240103-000000' },
+        { i: 1, t: '20230101-000000', o: 'old', l: 'Old' },
+        { i: 2, t: '20240102-000000', o: 'unnamed' }
+      ]);
+      sort = 3;
+      applySort(0);
+      same('occasion sorting uses capture timestamps', order, [1, 2, 0]);
+
+      // Without a snapshot the new order is not merely empty: it is refused.
+      reset(2, 0);
+      setSort(3);
+      check('occasion sort is unavailable without metadata', sort, 0);
+      check('the occasion option stays disabled', occasionOption.disabled, true);
+      onOccasions([{ i: 0 }, { i: 1 }]);
+      check('a snapshot without dates also leaves it disabled',
+        occasionOption.disabled, true);
+
+      // Invalid or missing dates are ordinary undated photos, never groups.
+      reset(2, 0);
+      onOccasions([
+        { i: 0, t: 'sometime in june', o: 'bad', l: 'Bad' },
+        { i: 1, t: '20240101-000000' }
+      ]);
+      check('an invalid capture date is not usable', occasionDate(0), null);
+      check('an invalid capture date cannot make a group', occasionGroup(0), null);
+      check('a valid date still enables the mode', occasionOption.disabled, false);
+      sort = 3;
+      applySort(0);
+      same('invalid dates sort after valid capture dates', order, [1, 0]);
+
+      reset(2, 0);
+      onOccasions([
+        { i: 0, t: 'not a date' },
+        { i: 1, t: '' }
+      ]);
+      check('a snapshot with no real dates stays disabled',
+        occasionOption.disabled, true);
+      check('a snapshot with no real dates clears metadata', occasionMeta, null);
+
+      // Non-contiguous members still belong to one labelled occasion block.
+      reset(4, 0);
+      onOccasions([
+        { i: 0, t: '20240101-000000', o: 'a', l: 'Alpha' },
+        { i: 1, t: '20240102-000000', o: 'b', l: 'Beta' },
+        { i: 2, t: '20240103-000000', o: 'a', l: 'Alpha' },
+        { i: 3, t: '20240104-000000', o: 'b', l: 'Beta' }
+      ]);
+      sort = 3;
+      applySort(0);
+      same('non-contiguous members are grouped by occasion', order, [0, 2, 1, 3]);
+      var grouped = occasionLayoutForWall();
+      check('each named occasion has one block', grouped.blocks.length, 2);
+      check('the first occasion block has both members', grouped.blocks[0].count, 2);
+      check('the second occasion block has both members', grouped.blocks[1].count, 2);
+
+      // Removing the only dated photo must revoke the mode, not leave an
+      // enabled sort with no chronological data.
+      reset(2, 0);
+      onOccasions([
+        { i: 0, t: '20240101-000000' },
+        { i: 1 }
+      ]);
+      sort = 3;
+      applySort(0);
+      check('one dated photo is enough to start the mode', occasionMode(), true);
+      onRemoved(0);
+      check('removing the last dated photo disables the option',
+        occasionOption.disabled, true);
+      check('removing the last dated photo resets the sort', sort, 0);
+      same('the remaining photo stays in the library', order, [1]);
+
+      // An undated row has no year to highlight, even when earlier rows do.
+      glass(400, 500);
+      reset(6, 0);
+      onOccasions([
+        { i: 0, t: '20240101-000000' },
+        { i: 1 }, { i: 2 }, { i: 3 }, { i: 4 }, { i: 5 }
+      ]);
+      sort = 3;
+      applySort(0);
+      zoom = 1;
+      wallGlide = null;
+      tap = null;
+      pinch = null;
+      zooming = null;
+      var undatedProbe = wallPad() + wallStep();
+      wallScroll = undatedProbe - wallTile() * 0.5;
+      yearCache = null;
+      same('an undated row has no year', yearAtScroll(), null);
+      var undatedItems = yearNavItems();
+      check('an undated row clears the current year', undatedItems[0].current, false);
+
+      // A year can occur in more than one row when name sorting includes
+      // folders. The highlight must follow the row, not the first year seen.
+      glass(400, 500);
+      reset(6, 0);
+      var repeatedNames = [
+        'a/20250101-000000.jpg',
+        'b/20240101-000000.jpg',
+        'c/20250101-000000.jpg',
+        'd/20240101-000000.jpg',
+        'e/20250101-000000.jpg',
+        'f/20240101-000000.jpg'
+      ];
+      for (var i = 0; i < repeatedNames.length; i++) {
+        listing[i].n = repeatedNames[i];
+        names[i] = repeatedNames[i];
+      }
+      sort = 1;
+      applySort(0);
+      zoom = 1;
+      wallGlide = null;
+      tap = null;
+      pinch = null;
+      zooming = null;
+      var probe = wallPad() + wallStep();
+      wallScroll = probe - wallTile() * 0.5;
+      yearCache = null;
+      same('the year highlight follows the actual row', yearAtScroll(), '2025');
+      var repeatedItems = yearNavItems();
+      check('a repeated year remains the current year', repeatedItems[0].year, '2025');
+      check('the repeated year is highlighted', repeatedItems[0].current, true);
+      check('the other year is not highlighted', repeatedItems[1].current, false);
+      glass(1024, 768);
+      reset(6, 0);
+    })();
 
     // ---------------------------------------------------------
     // The report

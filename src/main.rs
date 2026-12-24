@@ -110,7 +110,10 @@ async fn main() -> io::Result<()> {
   let listener = TcpListener::bind(&cfg.addr).await?;
   println!("photo frame on http://{}", cfg.addr);
   if let Some(path) = &cfg.collect_db {
-    println!("  caption database {} (read-only)", path.display());
+    println!(
+      "  photo-collect database {} (read-only)",
+      path.display()
+    );
   }
 
   // The gallery is shared by every connection and mutated by hide and rotate,

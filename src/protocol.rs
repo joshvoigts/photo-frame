@@ -21,6 +21,23 @@ pub struct Entry {
   pub name: String,
 }
 
+/// One photo's capture and occasion metadata for the occasion wall.
+///
+/// The short keys keep this snapshot small when a library has thousands of
+/// photos. `occasion_id` and `label` are both present only for a named
+/// occasion with a usable capture date; other photos arrive as ordinary photos.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct OccasionEntry {
+  #[serde(rename = "i")]
+  pub id: u32,
+  #[serde(rename = "t", skip_serializing_if = "Option::is_none")]
+  pub taken_at: Option<String>,
+  #[serde(rename = "o", skip_serializing_if = "Option::is_none")]
+  pub occasion_id: Option<String>,
+  #[serde(rename = "l", skip_serializing_if = "Option::is_none")]
+  pub label: Option<String>,
+}
+
 /// Everything a client needs before it can run its own slideshow. Which
 /// photo is up, and when to move on, is not in here: that belongs to the
 /// display, which asks for what it wants and keeps its own clock.
@@ -83,6 +100,11 @@ pub enum ServerMsg {
     ids: Vec<u32>,
     generation: u64,
   },
+  /// A read-only snapshot for the occasion-aware wall. It is sent after the
+  /// welcome when `PHOTO_COLLECT_DB` is configured; without it the client
+  /// keeps occasion sorting unavailable.
+  #[serde(rename = "occasions")]
+  Occasions { photos: Vec<OccasionEntry> },
   /// A small copy now exists that did not a moment ago.
   ///
   /// Only the frame's own generator sends this, and it is the reason that
@@ -143,6 +165,11 @@ pub fn removed(id: u32) -> Message {
 /// A completed keyword search, tagged with the request that produced it.
 pub fn search(q: String, ids: Vec<u32>, generation: u64) -> Message {
   encode(&ServerMsg::Search { q, ids, generation })
+}
+
+/// A capture/occasion snapshot for a newly connected display.
+pub fn occasions(photos: Vec<OccasionEntry>) -> Message {
+  encode(&ServerMsg::Occasions { photos })
 }
 
 /// A small copy landed. See [`ServerMsg::Thumb`].
@@ -274,6 +301,24 @@ mod tests {
       ),
       "{text}"
     );
+  }
+
+  #[test]
+  fn an_unnamed_occasion_has_no_group_fields_on_the_wire() {
+    let text = occasions(vec![OccasionEntry {
+      id: 4,
+      taken_at: Some("20240102-010000".into()),
+      occasion_id: None,
+      label: None,
+    }])
+    .to_text()
+    .unwrap()
+    .to_string();
+    assert!(text.contains("\"type\":\"occasions\""), "{text}");
+    assert!(text.contains("\"i\":4"), "{text}");
+    assert!(text.contains("\"t\":\"20240102-010000\""), "{text}");
+    assert!(!text.contains("\"o\":"), "{text}");
+    assert!(!text.contains("\"l\":"), "{text}");
   }
 
   #[test]
