@@ -177,7 +177,8 @@ var TICK = 500;
 
 // How long the photo on screen may be missing before the glass says so.
 // A photo normally arrives in milliseconds, so half a minute means the
-// server is up and not answering.
+// server is up and not answering. The same interval bounds a silent-want
+// retry and an unanswered search.
 var STALL = 30 * 1000;
 
 // Frame header: the photo's id, little endian.
@@ -218,7 +219,8 @@ var view = {
   changedAt: 0,
   pausedUntil: 0,
 };
-var loaded = false; // true once the server has said what it has
+var loaded = false; // true while this socket has delivered its welcome
+var hasWelcome = false; // true after the first welcome, including reconnects
 var infoUntil = 0; // when the plate takes itself down, 0 while it is off
 // The editing controls have their own temporary overlay. Keeping this separate
 // from the info plate means a tap reveals just two small buttons, not a wall of
@@ -236,9 +238,11 @@ var query = '';
 var searchMatches = null;
 var searchTimer = null;
 var searchPending = false;
+var searchPendingAt = 0; // when the current pending state started
 var searchGeneration = 0; // next request id
 var searchSent = 0; // request id awaiting an answer, 0 for none
 var SEARCH_DELAY = 250;
+var SEARCH_TIMEOUT = STALL;
 // The library, as the server named it, in the order the server chose:
 // `{i, n}` per photo, every photo, once, in the welcome. Names for photos
 // that have never been fetched is what lets the wall say what it is showing
@@ -305,13 +309,17 @@ var names = {};
 // with it: both are a few strings per photo, and both are only ever read for
 // the photo on the glass.
 var metas = new Map();
-// id -> true while a want or decode is in flight, or 'failed' after an
-// unreadable decode. Automatic prefetch leaves failed ids alone; an explicit
-// tile open can retry them. An entry is dropped when the photo arrives, so
-// this stays small.
+// id -> true while a want is in flight, 'decoding' while its bytes are being
+// decoded, or 'failed' after an unreadable decode. Automatic prefetch leaves
+// failed ids alone; an explicit tile open can retry them. Successful decoding
+// drops the entry, so this stays small.
 var asked = {};
-// When the photo on screen went missing, 0 while it is there.
+// When the photo on screen went missing, 0 while it is there. `waitingId`
+// keeps the stall clock attached to one photo, and `retryAt` bounds automatic
+// retries of a want that has produced no frame.
 var waitingSince = 0;
+var waitingId = -1;
+var retryAt = 0;
 var shown = -1; // id of the last full-size photo painted
 // A finger on the glass pulling the photo sideways, and the travel the
 // glass is heading into once that finger lifts. Both are null whenever
@@ -690,8 +698,14 @@ function onSortChange() {
 // matches while the server produces its complete answer, then replace them
 // with that answer when it arrives.
 function setSearchPending(pending) {
-  if (searchPending === pending) return;
+  if (searchPending === pending) {
+    // A new edit or request restarts the wait even if the boolean is already
+    // true; a completed or cancelled search always clears the timestamp.
+    searchPendingAt = pending ? now() : 0;
+    return;
+  }
   searchPending = pending;
+  searchPendingAt = pending ? now() : 0;
   // The empty-wall message is drawn into the wall, so a pending-state change
   // must invalidate the cached sheet even when no photo or query changed.
   invalidateSheet();
@@ -1218,6 +1232,14 @@ function tick() {
     editUntil = 0;
     renderChrome();
   }
+  if (searchPending && searchPendingAt === 0) {
+    searchPendingAt = t;
+  } else if (searchPending && t - searchPendingAt >= SEARCH_TIMEOUT) {
+    // A late answer is ignored because searchSent no longer names it. Keep
+    // the local filename matches and let the wall's idle rule run again.
+    searchSent = 0;
+    setSearchPending(false);
+  }
   // The wall is a detour, not a destination. Like the plate it takes
   // itself away once whoever opened it has stopped, and the frame goes
   // back to being a frame — travelling rather than cutting, so a wall left
@@ -1249,9 +1271,28 @@ function tick() {
       advance(behind);
     }
   }
-  var missing = !cache.has(current());
-  if (missing && waitingSince === 0) waitingSince = t;
-  else if (!missing && waitingSince !== 0) waitingSince = 0;
+  var id = current();
+  var missing = !cache.has(id);
+  if (!missing) {
+    waitingSince = 0;
+    waitingId = -1;
+    retryAt = 0;
+  } else {
+    if (waitingSince === 0 || waitingId !== id) {
+      waitingSince = t;
+      waitingId = id;
+      retryAt = 0;
+    }
+    // A silent want is not the same as a failed decode. Retry only the true
+    // latch, at most once per stall interval, and keep the original timestamp
+    // so the "No answer" hint remains truthful while the retry is in flight.
+    if (loaded && !browsing() && asked[id] === true &&
+        (retryAt === 0 || t >= retryAt) &&
+        t - waitingSince >= STALL) {
+      delete asked[id];
+      retryAt = t + STALL;
+    }
+  }
   prefetch();
   requestPaint();
 }
@@ -2824,8 +2865,16 @@ function moveScroll(event) {
   if (!tap.drag) {
     // Still inside the distance a choice is allowed to travel: nothing moves
     // yet, because a finger that is only on its way to choosing a photo should
-    // not drag the library along with it.
+    // not drag the library along with it. A horizontal drag is not vertical
+    // intent either; starting one here would manufacture a vertical offset
+    // when the origin is adjusted below.
     if (Math.abs(dy) <= TAP && Math.abs(p.clientX - tap.x) <= TAP) return;
+    if (Math.abs(p.clientX - tap.x) > Math.abs(dy)) {
+      // This was a horizontal drag, not a choice or a vertical scroll.
+      // Cancel the tap so its release cannot open the original tile.
+      tap = null;
+      return;
+    }
     tap.drag = true;
     tap.y = tap.y0 + (dy < 0 ? -TAP : TAP);
     dy = p.clientY - tap.y;
@@ -2982,7 +3031,8 @@ function onFrame(buffer) {
   // different photo in the meantime, which is the whole reason the frame can
   // afford to keep what it holds.
   // A failed decode stays latched until an explicit retry sends a new want.
-  if (asked[id] === 'failed') return;
+  // A second frame cannot start a competing decode while one is in flight.
+  if (asked[id] === 'failed' || asked[id] === 'decoding') return;
   if (!asked[id]) {
     delete asked[id];
     return;
@@ -2993,6 +3043,9 @@ function onFrame(buffer) {
   if (expected !== undefined && expected !== orientation) return;
   var revision = revisionOf(id);
   var bytes = new Uint8Array(buffer.slice(HEADER));
+  // The want has produced bytes. Keep the id latched, but distinguish decoding
+  // from a silent want so the stall retry cannot duplicate this request.
+  asked[id] = 'decoding';
   decodePhoto(bytes, mime(bytes), function (photo) {
     if (!photo) {
       // A stale failure belongs to an older revision and must not cancel its
@@ -3018,6 +3071,11 @@ function onFrame(buffer) {
     cache.set(id, scaleFor(photo, orientation));
     trim();
     finishPendingOpen(id);
+    // A full-size arrival can fill a tile in a clean cached sheet even when
+    // this photo is outside the slideshow's paint window. Dirty the sheet
+    // after the handoff, which can update one cell without a full bake; the
+    // paint request below is still limited to visible work.
+    invalidateSheet();
     // Paint when the photo that just landed is the one on the glass, or
     // the one coming into the gap — which is the same test, since the
     // gap only exists in the direction the glass is being pulled — or
@@ -3107,7 +3165,7 @@ function trim(wallCells) {
 // display order, so adding or removing a photo renumbers the photos after it
 // even when the seed is pinned. A listing whose overlaps all agree — usually
 // because a photo left while this display was off the wire — leaves the
-// numbers it did not touch alone, and the cache can stay.
+// numbers it did not touch alone, so the current id can stay on reconnect.
 function wasRenumbered(photos) {
   for (var i = 0; i < photos.length; i++) {
     var known = names[photos[i].i];
@@ -3125,15 +3183,15 @@ function onWelcome(msg) {
   yearCache = null;
   if (occasionOption) occasionOption.disabled = true;
   if (sort === 3) sort = 0;
-  // A restart usually numbers its photos afresh, so an id from an old run
-  // belongs to some other file and everything held against those numbers
-  // goes. The seed catches a new run, but not a run started on a changed
-  // tree under a pinned `PHOTO_SEED`, so the names themselves are checked
-  // too: an id this side already knows must still mean the same file. When
-  // they agree, a reconnect after a hide somewhere else keeps the bitmaps it
-  // has and the photograph it was looking at.
-  var restart = !loaded || msg.seed !== view.seed ||
+  // A new run usually numbers its photos afresh, so an id from an old run
+  // belongs to some other file. The seed catches a new run, but not a run
+  // started on a changed tree under a pinned `PHOTO_SEED`, so the names are
+  // checked too: an id this side already knows must still mean the same file.
+  // A same-library reconnect keeps the current id where possible, but cached
+  // bytes are reloaded: a rotation or hide may have happened while offline.
+  var libraryChanged = !hasWelcome || msg.seed !== view.seed ||
     (msg.photos ? wasRenumbered(msg.photos) : true);
+  var resetCache = !loaded || libraryChanged;
   view.seed = msg.seed;
   view.interval_ms = msg.interval_ms;
   view.pause_ms = msg.pause_ms;
@@ -3148,10 +3206,10 @@ function onWelcome(msg) {
     names[listing[i].i] = listing[i].n;
   }
   applySort(was);
-  if (restart) {
-    // A new run, so every number means something else: nothing held can be
-    // answered for, and the slideshow starts from the front rather than from
-    // a place in an order that no longer exists.
+  if (resetCache) {
+    // Old socket work and bytes cannot be trusted after a reconnect. Keep the
+    // current id when the library identity is unchanged; only a new or
+    // renumbered library starts at the front.
     cache.clear();
     metas.clear();
     thumbs.clear();
@@ -3161,12 +3219,14 @@ function onWelcome(msg) {
     epoch += 1;
     revisions = {};
     refreshOrientation = {};
-    view.index = 0;
+    shown = -1;
+    if (libraryChanged) view.index = 0;
   }
+  hasWelcome = true;
   searchMatches = localMatches(query);
-  // Wants in flight on the old socket will never answer, so everything
-  // is askable again — small copies included, since a restart is also how
-  // a thumbnail folder appears and disappears.
+  // On a reconnect, wants in flight on the old socket will never answer, so
+  // everything is askable again — small copies included, since a restart is
+  // also how a thumbnail folder appears and disappears.
   asked = {};
   thumbAsked = {};
   view.changedAt = now();
@@ -3174,6 +3234,8 @@ function onWelcome(msg) {
   // The wait belongs to the order that just ended; whatever is asked
   // for next starts its own clock.
   waitingSince = 0;
+  waitingId = -1;
+  retryAt = 0;
   // A travel in flight would land on a photo the new order does not put
   // there, so the glass settles where it is instead.
   dropGestures();
@@ -3276,6 +3338,8 @@ function onRemoved(id) {
   // one that is actually held rather than naming one that is not.
   if (shown === id) shown = -1;
   waitingSince = 0;
+  waitingId = -1;
+  retryAt = 0;
   // Same reason as on a welcome: the places have moved under the glass, so
   // nothing half-finished can be trusted to land right.
   dropGestures();
@@ -3744,7 +3808,12 @@ function onWheel(event) {
   // waiting for the frame. Consecutive wheel events can then accumulate.
   catchScroll(false);
   touchedAt = now();
-  wheelDelta += event.deltaY;
+  var delta = event.deltaY;
+  // WheelEvent deltaMode is pixels on some browsers and lines or pages on
+  // others. Normalize before accumulating so Firefox does not crawl.
+  if (event.deltaMode === 1) delta *= 16;
+  else if (event.deltaMode === 2) delta *= wallBox();
+  wheelDelta += delta;
   requestPaint();
 }
 

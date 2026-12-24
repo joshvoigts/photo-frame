@@ -165,8 +165,8 @@
     }
 
     // Back to a known state, so no test inherits a wall from the one before
-    // it. `reset` writes the page's own globals rather than going through
-    // `onWelcome`, which would need a server, a socket and a real library.
+    // it. Most tests use `reset`; the connection tests below call `onWelcome`
+    // with inline messages rather than needing a server or a real library.
     function reset(n, index) {
       listing = [];
       names = {};
@@ -182,6 +182,7 @@
       query = '';
       searchMatches = null;
       searchPending = false;
+      searchPendingAt = 0;
       searchGeneration = 0;
       searchSent = 0;
       if (searchTimer !== null) clearTimeout(searchTimer);
@@ -199,8 +200,11 @@
       view.pause_ms = 120000;
       view.thumbs = false;
       loaded = true;
+      hasWelcome = true;
       shown = -1;
       waitingSince = 0;
+      waitingId = -1;
+      retryAt = 0;
       infoUntil = 0;
       editUntil = 0;
       refreshOrientation = {};
@@ -259,6 +263,63 @@
       }
       return missing;
     }
+
+    // A restart clears the cache, so it must also clear the id of the last
+    // painted photo. Otherwise a newly fetched neighbor can reuse that id and
+    // be painted while the new current photo is still missing.
+    (function () {
+      reset(4, 2);
+      holdFrames([2]);
+      shown = 2;
+      var previousSeed = view.seed;
+      var previousSocket = socket;
+      view.seed = 10;
+      loaded = true;
+      socket = null;
+      onWelcome({
+        seed: 11,
+        interval_ms: 10000,
+        pause_ms: 120000,
+        thumbs: false,
+        photos: [{ i: 0, n: 'new0.jpg' }, { i: 1, n: 'new1.jpg' }]
+      });
+      check('a restart clears the old shown id', shown, -1);
+      check('and starts at the front of the new order', view.index, 0);
+      view.seed = previousSeed;
+      socket = previousSocket;
+    })();
+
+    // A same-library reconnect keeps the photograph and its local place, but
+    // reloads the bytes rather than trusting them across a possible offline
+    // edit.
+    (function () {
+      reset(4, 1);
+      holdFrames([1]);
+      shown = 1;
+      var previousSeed = view.seed;
+      var previousSocket = socket;
+      var previousHasWelcome = hasWelcome;
+      var photos = [];
+      for (var i = 0; i < 4; i++) photos.push({ i: i, n: nameOf(i) });
+      view.seed = 10;
+      hasWelcome = true;
+      loaded = false;
+      socket = null;
+      onWelcome({
+        seed: 10,
+        interval_ms: 10000,
+        pause_ms: 120000,
+        thumbs: false,
+        photos: photos
+      });
+      check('a same-library reconnect keeps the current photo', current(), 1);
+      check('and its place in the local order', view.index, 1);
+      check('but reloads cached bytes', cache.size, 0);
+      check('and clears the old shown id', shown, -1);
+      view.seed = previousSeed;
+      socket = previousSocket;
+      hasWelcome = previousHasWelcome;
+    })();
 
     // ---------------------------------------------------------
     // Persistent rotation and the tap-to-edit overlay
@@ -759,6 +820,33 @@
     check('a finger held still before it lifts carries nothing',
       wallGlide, null);
 
+    // A horizontal drag is neither a tile choice nor a vertical scroll. It
+    // must not manufacture a vertical offset while spending the tap play.
+    (function () {
+      reset(200, 0);
+      zoom = 1;
+      onTouchStart({ touches: [{ clientX: 100, clientY: 400 }] });
+      onTouchMove({
+        touches: [{ clientX: 140, clientY: 400 }],
+        preventDefault: function () {},
+      });
+      check('a horizontal wall drag does not move the wall', wallScroll, 0);
+      check('and cancels the pending choice', tap, null);
+      onTouchEnd({ touches: [] });
+      check('and does not open the tile under the initial touch', current(), 0);
+
+      reset(200, 0);
+      zoom = 1;
+      onTouchStart({ touches: [{ clientX: 100, clientY: 400 }] });
+      onTouchMove({
+        touches: [{ clientX: 200, clientY: 420 }],
+        preventDefault: function () {},
+      });
+      check('a horizontal-dominant drag does not scroll vertically either',
+        wallScroll, 0);
+      onTouchEnd({ touches: [] });
+    })();
+
     // `Esc`, a spread and a second finger all take the wall out of the coast's
     // hands where the coast actually got to, not where it started.
     reset(200, 0);
@@ -858,6 +946,17 @@
     onWheel({ deltaY: 90, preventDefault: function () {} });
     check('and not at all on a photo', wallScroll, 0);
     check('a photo-view wheel leaves no pending delta', wheelDelta, 0);
+
+    reset(200, 0);
+    zoom = 1;
+    onWheel({ deltaY: 3, deltaMode: 1, preventDefault: function () {} });
+    step();
+    check('line-mode wheel deltas become pixels', wallScroll, 48);
+    reset(200, 0);
+    zoom = 1;
+    onWheel({ deltaY: 1, deltaMode: 2, preventDefault: function () {} });
+    step();
+    check('page-mode wheel deltas become a wall page', wallScroll, wallBox());
 
     reset(200, 0);
     zoom = 1;
@@ -1596,12 +1695,20 @@
     var arrivalHead = new DataView(arrival);
     arrivalHead.setUint32(0, closingTile.id, true);
     arrivalHead.setUint16(4, 1, true);
+    var realBakeForTest = bake;
+    var bakeCalls = 0;
+    bake = function (fullId) {
+      bakeCalls += 1;
+      return realBakeForTest(fullId);
+    };
     onFrame(arrival);
+    bake = realBakeForTest;
     sheetContext.drawImage = realSheetDraw;
     decodePhoto = oldDecode;
     reveal();
     var full = cache.get(closingTile.id);
     check('the handoff repaints only the chosen cell', sheetFrames.length, 1);
+    check('the clean handoff does not rebake the wall', bakeCalls, 0);
     check('the handoff does not draw the selected thumbnail',
       sheetFrames.indexOf(closingThumb), -1);
     check('the handoff draws the selected full image',
@@ -1669,6 +1776,31 @@
     check('the click hit test opens the pressed tile', view.index, pressCell.i);
     check('and closes over the full image', zooming.to, 0);
     socket = previousSocket;
+
+    // A full-size photo can arrive in the background while the photo view is
+    // up. Even when that arrival does not need a paint, it must dirty a clean
+    // cached wall so the next wall opening cannot keep an old black tile.
+    (function () {
+      glass(1024, 768);
+      reset(20, 0);
+      holdFrames([0]);
+      shown = 0;
+      sheet = document.createElement('canvas');
+      sheetDirty = false;
+      asked[1] = true;
+      var oldDecode = decodePhoto;
+      decodePhoto = function (bytes, type, callback) {
+        callback(frame(400, 300));
+      };
+      var arrival = new ArrayBuffer(HEADER + 1);
+      var arrivalHead = new DataView(arrival);
+      arrivalHead.setUint32(0, 1, true);
+      arrivalHead.setUint16(4, 1, true);
+      onFrame(arrival);
+      check('a background full-photo arrival caches the photo', cache.has(1), true);
+      check('and dirties a clean cached wall', sheetDirty, true);
+      decodePhoto = oldDecode;
+    })();
 
     // A failed decode is latched against automatic prefetch, but an explicit
     // tile open is a fresh request and can recover when the file is readable.
@@ -2267,6 +2399,122 @@
     tick();
     check('and no longer', zooming.to, 0);
     zooming = null;
+
+    // A want that produces no frame gets a bounded automatic retry. A decode
+    // that actually failed keeps its different, explicit-retry latch.
+    (function () {
+      glass(1024, 768);
+      reset(20, 0);
+      var previousSocket = socket;
+      var sent = [];
+      socket = {
+        readyState: WebSocket.OPEN,
+        send: function (text) { sent.push(JSON.parse(text)); },
+      };
+      view.changedAt = now();
+      view.pausedUntil = now() + 100000;
+      function wantsFor(id) {
+        var n = 0;
+        for (var i = 0; i < sent.length; i++) {
+          if (sent[i].type === 'want' && sent[i].id === id) n += 1;
+        }
+        return n;
+      }
+      asked[0] = true;
+      waitingSince = now() - STALL - 1;
+      waitingId = 0;
+      retryAt = 0;
+      tick();
+      check('a stalled silent want is retried', wantsFor(0), 1);
+      check('the retry gets a bounded deadline', retryAt > now(), true);
+
+      sent = [];
+      asked[0] = true;
+      waitingSince = now() - STALL - 1;
+      retryAt = now() - 1;
+      tick();
+      check('a silent want is retried again after its interval', wantsFor(0), 1);
+
+      sent = [];
+      asked[0] = 'failed';
+      waitingSince = now() - STALL - 1;
+      waitingId = 0;
+      retryAt = 0;
+      tick();
+      check('a failed decode still waits for an explicit retry', wantsFor(0), 0);
+
+      sent = [];
+      asked[0] = true;
+      waitingSince = now() - STALL - 1;
+      waitingId = 0;
+      retryAt = 0;
+      zoom = 1;
+      tick();
+      check('wall browsing does not consume a retry', wantsFor(0), 0);
+      check('and leaves the retry unscheduled', retryAt, 0);
+      zoom = 0;
+      tick();
+      check('leaving the wall allows the retry', wantsFor(0), 1);
+      socket = previousSocket;
+    })();
+
+    // A frame that has arrived but is still decoding is not a silent want.
+    (function () {
+      glass(1024, 768);
+      reset(20, 0);
+      var previousSocket = socket;
+      var sent = [];
+      socket = {
+        readyState: WebSocket.OPEN,
+        send: function (text) { sent.push(JSON.parse(text)); },
+      };
+      view.changedAt = now();
+      view.pausedUntil = now() + 100000;
+      var oldDecode = decodePhoto;
+      var decodeCalls = 0;
+      var finishDecode;
+      decodePhoto = function (bytes, type, callback) {
+        decodeCalls += 1;
+        finishDecode = callback;
+      };
+      asked[0] = true;
+      waitingSince = now() - STALL - 1;
+      waitingId = 0;
+      retryAt = 0;
+      var arrival = new ArrayBuffer(HEADER + 1);
+      var arrivalHead = new DataView(arrival);
+      arrivalHead.setUint32(0, 0, true);
+      arrivalHead.setUint16(4, 1, true);
+      onFrame(arrival);
+      onFrame(arrival);
+      check('a frame starts one decode', decodeCalls, 1);
+      check('the decode has its own latch', asked[0], 'decoding');
+      sent = [];
+      tick();
+      var retries = 0;
+      for (var i = 0; i < sent.length; i++) {
+        if (sent[i].type === 'want' && sent[i].id === 0) retries += 1;
+      }
+      check('a decoding photo is not retried as a silent want', retries, 0);
+      finishDecode(frame(400, 300));
+      check('a successful decode clears the latch', asked[0], undefined);
+      decodePhoto = oldDecode;
+      socket = previousSocket;
+    })();
+
+    // A search that never answers gets the same bounded wait as a silent
+    // photo want, rather than disabling the wall's idle close forever.
+    (function () {
+      reset(20, 0);
+      zoom = 1;
+      view.pausedUntil = now() + 100000;
+      searchPending = true;
+      searchPendingAt = now() - SEARCH_TIMEOUT - 1;
+      searchSent = 1;
+      tick();
+      check('an unanswered search stops being pending', searchPending, false);
+      check('and forgets its request id', searchSent, 0);
+    })();
 
     // ---------------------------------------------------------
     // Occasions and the year rail
