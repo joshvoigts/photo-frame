@@ -1061,8 +1061,8 @@ function easeOut(t) {
 // instead, not the canvas.
 function drawOverlays() {
   // The year rail is visible-canvas chrome, not part of the cached wall. It
-  // stays put through a programmatic scroll such as a year jump, but not
-  // through a finger drag or a pinch/zoom transition.
+  // stays put through finger scrolling and programmatic scrolls such as a
+  // year jump, but not through a pinch/zoom transition.
   var items = yearNavVisible() ? yearNavItems() : [];
   var hovered = yearHover(items);
   setYearCursor(hovered);
@@ -2134,11 +2134,11 @@ function yearNavItems() {
   return items;
 }
 
-// A year jump is a wall glide, not a finger drag. Keep the rail up through
-// that glide so clicking a year does not make its own navigation vanish.
-// Pinches and actual touch scrolling still take the chrome away.
+// Keep the rail up through every wall scroll, including a finger drag and
+// the coast after a flick, so it does not disappear while the wall moves.
+// Pinches and zoom transitions still take the chrome away.
 function yearNavVisible() {
-  return zoom === 1 && !pinch && !zooming && !(tap && tap.drag);
+  return zoom === 1 && !pinch && !zooming;
 }
 
 function yearAtItems(items, x, y) {

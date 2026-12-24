@@ -2345,6 +2345,26 @@
       var years = [];
       for (var i = 0; i < stops.length; i++) years.push(stops[i].year);
       same('the year rail follows capture years', years, ['2023', '2024', '2025']);
+
+      // A finger scroll is still a scroll, not a reason to remove the rail.
+      onTouchStart({ touches: [{ clientX: 100, clientY: 500 }] });
+      onTouchMove({
+        touches: [{ clientX: 100, clientY: 400 }],
+        preventDefault: function () {},
+      });
+      check('the year rail stays visible during a touch scroll',
+        yearNavVisible(), true);
+      var dragTextDraws = 0;
+      var dragFillText = g.fillText;
+      g.fillText = function () { dragTextDraws += 1; };
+      drawOverlays();
+      g.fillText = dragFillText;
+      check('the year rail is painted during the drag', dragTextDraws > 0, true);
+      onTouchEnd({ touches: [] });
+      wallGlide = null;
+      wallScroll = 0;
+      queued = false;
+
       var items = yearNavItems();
       check('the year rail has something to show', items.length > 0, true);
       check('the first year is current at the top', items[0].year, '2023');
