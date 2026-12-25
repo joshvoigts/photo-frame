@@ -4,15 +4,23 @@
 
 ## Quick start
 
-Run the server from the repository root so it can find `client/`:
-
 ```sh
 mkdir -p library/final
 # Add JPEG, PNG, or GIF photos to library/final.
 cargo run --release
 ```
 
-Open `http://127.0.0.1:8124/` on the display. The `final/` directory must exist before the server starts.
+Open `http://127.0.0.1:8124/` on the display. The `final/` directory must exist before the server starts. The browser client is embedded in the binary at build time, so a built or installed binary can run from any directory; only the photo library path is relative to the working directory when `PHOTO_LIBRARY` is unset.
+
+To install the binary from a checkout:
+
+```sh
+cargo install --path .
+```
+
+## License
+
+MIT; see [LICENSE](LICENSE). Contributions are welcome under the terms in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 To use an existing library:
 
@@ -69,7 +77,7 @@ For caption search and occasion sorting, set `PHOTO_COLLECT_DB` to photo-collect
 
 ## Service
 
-`example/photo-frame.service` is an example systemd user unit. Edit its checkout and library paths before installing it. The unit uses the checkout root as its working directory because the server reads `client/` relative to that directory.
+`example/photo-frame.service` is an example systemd user unit. Edit its checkout and library paths before installing it. The unit's working directory only matters for a relative `PHOTO_LIBRARY` default; the client files are embedded in the binary.
 
 ## Design notes
 

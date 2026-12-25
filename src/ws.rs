@@ -613,12 +613,15 @@ async fn want(
   });
 }
 
-async fn serve_static(
-  stream: &mut TcpStream,
+async fn serve_static<S>(
+  stream: &mut S,
   path: &[u8],
   thumbs: &Option<PathBuf>,
   demand: &Demand,
-) -> io::Result<()> {
+) -> io::Result<()>
+where
+  S: AsyncWrite + Unpin,
+{
   if path == b"/icon.png" {
     return write_http_response(
       stream,
@@ -632,16 +635,10 @@ async fn serve_static(
   if let Some(relative) = path.strip_prefix(b"/thumbs/") {
     return serve_thumb(stream, relative, thumbs, demand).await;
   }
-  let Some((ctype, file)) = static_route(path) else {
+  let Some((ctype, body)) = static_route(path) else {
     return serve_404(stream).await;
   };
-  match fs::read(file).await {
-    Ok(body) => {
-      write_http_response(stream, "200 OK", ctype, &body, NO_STORE)
-        .await
-    }
-    Err(_) => serve_404(stream).await,
-  }
+  write_http_response(stream, "200 OK", ctype, body, NO_STORE).await
 }
 
 /// Serve a thumbnail only for a photo in the current listing.
@@ -756,25 +753,31 @@ fn image_type(path: &Path) -> &'static str {
   }
 }
 
-/// Allowlist static files and their content types.
-fn static_route(path: &[u8]) -> Option<(&'static str, &'static str)> {
+/// Allowlist static files and their content types. Bodies are embedded
+/// at build time, so the binary needs no `client/` directory beside it.
+fn static_route(
+  path: &[u8],
+) -> Option<(&'static str, &'static [u8])> {
   match path {
-    b"/" | b"/index.html" => {
-      Some(("text/html; charset=utf-8", "client/index.html"))
-    }
-    b"/selftest.html" => {
-      Some(("text/html; charset=utf-8", "client/selftest.html"))
-    }
-    b"/walltest.html" => {
-      Some(("text/html; charset=utf-8", "client/walltest.html"))
-    }
+    b"/" | b"/index.html" => Some((
+      "text/html; charset=utf-8",
+      include_bytes!("../client/index.html"),
+    )),
+    b"/selftest.html" => Some((
+      "text/html; charset=utf-8",
+      include_bytes!("../client/selftest.html"),
+    )),
+    b"/walltest.html" => Some((
+      "text/html; charset=utf-8",
+      include_bytes!("../client/walltest.html"),
+    )),
     b"/exif.js" => Some((
       "application/javascript; charset=utf-8",
-      "client/exif.js",
+      include_bytes!("../client/exif.js"),
     )),
     b"/viewer.js" => Some((
       "application/javascript; charset=utf-8",
-      "client/viewer.js",
+      include_bytes!("../client/viewer.js"),
     )),
     _ => None,
   }
@@ -991,7 +994,7 @@ mod tests {
   }
 
   #[test]
-  fn every_static_route_names_a_file_that_exists() {
+  fn every_static_route_has_a_charset_and_a_body() {
     for path in [
       &b"/"[..],
       &b"/index.html"[..],
@@ -1000,18 +1003,47 @@ mod tests {
       &b"/exif.js"[..],
       &b"/viewer.js"[..],
     ] {
-      let Some((ctype, file)) = static_route(path) else {
-        panic!("{:?} is not routed at all", path);
+      let Some((ctype, body)) = static_route(path) else {
+        panic!("{path:?} is not routed at all");
       };
       assert!(
         ctype.contains("charset=utf-8"),
-        "{file} has no charset"
+        "{path:?} has no charset"
       );
       assert!(
-        std::path::Path::new(file).is_file(),
-        "{path:?} is routed to {file}, which is not there"
+        !body.is_empty(),
+        "{path:?} has an empty embedded body"
       );
     }
+  }
+
+  #[tokio::test(flavor = "current_thread")]
+  async fn serve_static_sends_the_embedded_page() {
+    async fn response(path: &[u8]) -> String {
+      let (mut client, mut server) = tokio::io::duplex(8192);
+      let demand = Demand::new(&[(0, String::new())]);
+      serve_static(&mut server, path, &None, &demand)
+        .await
+        .unwrap();
+      drop(server);
+      let mut buf = Vec::new();
+      client.read_to_end(&mut buf).await.unwrap();
+      String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    let index = response(b"/").await;
+    assert!(index.starts_with("HTTP/1.1 200 OK"), "{index}");
+    assert!(index.contains("<title>Photo Frame</title>"), "{index}");
+    let missing = response(b"/no-such-page.html").await;
+    assert!(
+      missing.starts_with("HTTP/1.1 404 Not Found"),
+      "{missing}"
+    );
+    let traversal = response(b"/../Cargo.toml").await;
+    assert!(
+      traversal.starts_with("HTTP/1.1 404 Not Found"),
+      "{traversal}"
+    );
   }
 
   #[test]

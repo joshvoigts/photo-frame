@@ -2,7 +2,14 @@
 name = "photo-frame"
 version = "0.1.0"
 edition = "2021"
-# Keep the package unpublished; the audit policy skips its license check.
+description = "Slideshow viewer for a wall-mounted display: a Rust server scans a photo library and serves a browser-based viewer."
+license = "MIT"
+authors = ["Josh Voigts"]
+readme = "README.md"
+keywords = ["slideshow", "photo", "display", "websocket"]
+categories = ["multimedia", "command-line-utilities"]
+# Installable from a checkout (`cargo install --path .`) but not yet
+# published to crates.io.
 publish = false
 
 [dependencies]

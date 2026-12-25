@@ -1,4 +1,4 @@
-# CI checks this policy and the lockfile together.
+# Check this policy and the lockfile together with `cargo deny check`.
 
 [advisories]
 yanked = "deny"
@@ -15,7 +15,8 @@ allow = [
   "Unicode-3.0",
   "Zlib",
 ]
-# The package is unpublished and has no declared license.
+# The package is unpublished, so its license is not checked against
+# dependencies; the license field itself is still declared in Cargo.toml.
 private = { ignore = true }
 unused-allowed-license = "allow"
 confidence-threshold = 0.8

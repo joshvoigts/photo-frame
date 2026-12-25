@@ -11,7 +11,8 @@ After=network.target
 
 [Service]
 Type=simple
-# Static files are read relative to the checkout root.
+# Only matters for a relative PHOTO_LIBRARY default; the client files
+# are embedded in the binary.
 WorkingDirectory=%h/photo-frame
 ExecStart=%h/photo-frame/target/release/photo-frame 0.0.0.0:8124
 # One library path derives final/, exclude/, and thumbs/.

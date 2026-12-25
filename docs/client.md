@@ -4,7 +4,7 @@
 
 The client has no build step and no JavaScript dependencies. `index.html` contains its stylesheet and loads `exif.js` and `viewer.js` as classic scripts. The code intentionally uses ES5 syntax for older devices such as an iPad 2 running iOS 9.3; newer syntax can prevent the entire file from parsing and leave a blank display.
 
-The scripts share global scope, so `exif.js` is wrapped in an IIFE and exports only `readExif` and `orientationName`. Repository files are served with `no-store`; the generated icon is cached for one hour.
+The scripts share global scope, so `exif.js` is wrapped in an IIFE and exports only `readExif` and `orientationName`. Client files are served with `no-store`; the generated icon is cached for one hour.
 
 ## Display-owned state
 
