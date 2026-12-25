@@ -18,10 +18,6 @@ To install the binary from a checkout:
 cargo install --path .
 ```
 
-## License
-
-MIT; see [LICENSE](LICENSE). Contributions are welcome under the terms in [CONTRIBUTING.md](CONTRIBUTING.md).
-
 To use an existing library:
 
 ```sh
