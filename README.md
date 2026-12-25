@@ -1,5 +1,7 @@
 # photo-frame
 
+![photo-frame slideshow viewer](docs/photo-frame.jpeg)
+
 `photo-frame` is a slideshow viewer for a wall-mounted display. A Rust server scans a photo library and serves a browser-based viewer over HTTP and WebSocket. Each browser keeps its own slideshow, photo cache, and tile view; the client has no build step or JavaScript dependencies.
 
 ## Quick start
