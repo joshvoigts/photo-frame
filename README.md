@@ -45,7 +45,7 @@ Settings are read at startup.
 | `PHOTO_INTERVAL` | `10` | Seconds each photo stays up; values below 1 are clamped to 1. |
 | `PHOTO_PAUSE` | `120` | Seconds the slideshow pauses after a manual swipe. |
 | `PHOTO_SEED` | Random each run | Salt for the default display order; set it to reproduce an order. |
-| `PHOTO_COLLECT_DB` | Unset | Optional photo-collect SQLite manifest, opened read-only for captions and occasion metadata. |
+| `PHOTO_COLLECT_DB` | Unset | Optional [photo-collect](https://github.com/joshvoigts/photo-collect) SQLite manifest, opened read-only for captions and occasion metadata. |
 | `PHOTO_DEBUG` | Unset | Print frequent diagnostic messages when set to a non-empty value other than `0`. |
 
 The retired variables `PHOTO_ROOT`, `PHOTO_EXCLUDE`, `PHOTO_THUMBS`, and `PHOTO_HIDDEN` cause startup to fail rather than being silently ignored.
@@ -61,17 +61,17 @@ library/
 
 Supported input extensions are `.jpg`, `.jpeg`, `.png`, and `.gif`. Dotfiles and dotfolders are skipped. The library is scanned once at startup, so restart after adding or moving photos externally.
 
-The server creates `exclude/` and tries to create `thumbs/`; missing thumbnails are generated in the background when possible. `photo-collect` can generate the same cache. The `/thumbs/` route only serves thumbnails for photos currently in `final/`.
+The server creates `exclude/` and tries to create `thumbs/`; missing thumbnails are generated in the background when possible. [`photo-collect`](https://github.com/joshvoigts/photo-collect) can generate the same cache. The `/thumbs/` route only serves thumbnails for photos currently in `final/`.
 
 Tapping a photo reveals rotate and hide controls. Hide moves the photo into `exclude/` and removes it from the display. Rotate changes EXIF orientation without re-encoding the keeper’s pixels; rotation supports JPEG and PNG, but not GIF.
 
 The arrow keys page through photos, `R` rotates, `I` shows photo details, and `Esc` opens or closes the tile view. A pinch also opens the tile view on touch displays. The tile view supports filename search, sorting, and—when `PHOTO_COLLECT_DB` is configured—caption search and occasion sorting.
 
-## Use with photo-collect
+## Use with [photo-collect](https://github.com/joshvoigts/photo-collect)
 
-Set `photo-collect`’s `[paths].library` and this project’s `PHOTO_LIBRARY` to the same directory. Their default `final/`, `exclude/`, and `thumbs/` folders then agree: a hide in the frame is reconciled by the next `photo-collect ingest`.
+Set [`photo-collect`](https://github.com/joshvoigts/photo-collect)’s `[paths].library` and this project’s `PHOTO_LIBRARY` to the same directory. Their default `final/`, `exclude/`, and `thumbs/` folders then agree: a hide in the frame is reconciled by the next `photo-collect ingest`.
 
-For caption search and occasion sorting, set `PHOTO_COLLECT_DB` to photo-collect’s manifest path, normally `$XDG_STATE_HOME/photo-collect/db.sqlite3`.
+For caption search and occasion sorting, set `PHOTO_COLLECT_DB` to [photo-collect](https://github.com/joshvoigts/photo-collect)’s manifest path, normally `$XDG_STATE_HOME/photo-collect/db.sqlite3`.
 
 ## Service
 

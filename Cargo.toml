@@ -6,6 +6,7 @@ description = "Slideshow viewer for a wall-mounted display: a Rust server scans 
 license = "MIT"
 authors = ["Josh Voigts"]
 readme = "README.md"
+repository = "https://github.com/joshvoigts/photo-frame"
 keywords = ["slideshow", "photo", "display", "websocket"]
 categories = ["multimedia", "command-line-utilities"]
 # Installable from a checkout (`cargo install --path .`) but not yet
