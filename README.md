@@ -34,6 +34,16 @@ PHOTO_ADDR=0.0.0.0:8124 cargo run --release
 
 You can also pass the address as the first argument, for example `cargo run --release -- 0.0.0.0:8124`; the argument takes precedence over `PHOTO_ADDR`. The server uses plain HTTP without authentication, so do not expose it to an untrusted network.
 
+## Add to an iPad home screen
+
+Open the frame's address in Safari on the iPad. When connecting over the network, use the host computer's local IP address; `127.0.0.1` refers to the iPad itself.
+
+1. Tap **Share** in Safari.
+2. Choose **Add to Home Screen**.
+3. Confirm the name **Photo Frame**, or enter another name, and tap **Add**.
+
+The home-screen icon comes from the server's generated `/icon.png`. Opening it launches the viewer full screen without Safari's browser controls.
+
 ## Configuration
 
 Settings are read at startup.
